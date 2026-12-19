@@ -14,10 +14,11 @@ from aiogram.types import (
     BufferedInputFile
 )
 
-# --- НАСТРОЙКИ ИЗ ПЕРЕМЕННЫХ ОКРУЖЕНИЯ RENDER ---
+# --- НАСТРОЙКИ ---
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 XROCKET_API_KEY = os.getenv("XROCKET_API_KEY")
 PRICE_USDT = float(os.getenv("PRICE_USDT", "5"))
+ADMIN_ID = os.getenv("ADMIN_ID", "").strip()  # твой ID для бесплатной генерации
 PORT = int(os.getenv("PORT", "10000"))
 RENDER_URL = os.getenv("RENDER_EXTERNAL_URL", "")
 
@@ -33,7 +34,7 @@ bot = Bot(
 )
 dp = Dispatcher()
 
-# --- БАЗА ДАННЫХ ---
+# --- БАЗА ---
 conn = sqlite3.connect("orders.db", check_same_thread=False)
 cursor = conn.cursor()
 cursor.execute("""
@@ -61,7 +62,7 @@ def mark_paid(user_id: int):
     cursor.execute("UPDATE orders SET status = 'paid' WHERE user_id = ?", (user_id,))
     conn.commit()
 
-# --- API XROCKET (ИСПРАВЛЕНО) ---
+# --- XROCKET ---
 def rocket_headers():
     return {
         "Authorization": f"Bearer {XROCKET_API_KEY}",
@@ -71,12 +72,12 @@ def rocket_headers():
 async def create_xrocket_invoice(amount: float, prompt: str):
     url = f"{XROCKET_BASE}/invoices"
     payload = {
-        "priceAmount": str(amount),          # строка, не число
+        "priceAmount": str(amount),
         "priceCurrency": "USDT",
         "numPayments": 1,
-        "payCurrencies": ["USDT"],           # массив с одним элементом
+        "payCurrencies": ["USDT"],
         "description": f"Генерация картинки: {prompt[:60]}",
-        "expiresIn": 3600000                 # миллисекунды (1 час)
+        "expiresIn": 3600000
     }
     async with ClientSession() as session:
         async with session.post(url, json=payload, headers=rocket_headers()) as resp:
@@ -116,9 +117,12 @@ async def generate_image_bytes(prompt: str) -> bytes:
 # --- ХЕНДЛЕРЫ ---
 @dp.message(CommandStart())
 async def start_handler(message: Message):
+    is_admin = str(message.from_user.id) == ADMIN_ID
+    extra = "\n👑 <b>У тебя админ-доступ: генерация бесплатная.</b>" if is_admin else ""
     await message.answer(
         "👋 <b>Привет! Я бот для генерации изображений.</b>\n\n"
-        f"💎 Стоимость: <b>{PRICE_USDT} USDT</b> через xRocket.\n\n"
+        f"💎 Стоимость: <b>{PRICE_USDT} USDT</b> через xRocket."
+        f"{extra}\n\n"
         "Напиши, что хочешь нарисовать:"
     )
 
@@ -136,12 +140,29 @@ async def prompt_handler(message: Message):
         await message.answer("⚠️ Слишком короткий запрос.")
         return
 
+    # --- БЕСПЛАТНО ДЛЯ ТЕБЯ (АДМИНА) ---
+    if str(message.from_user.id) == ADMIN_ID:
+        loading = await message.answer("👑 Админ-режим: рисую бесплатно, подожди 10–40 секунд...")
+        try:
+            img_bytes = await generate_image_bytes(prompt)
+            photo = BufferedInputFile(img_bytes, filename="image.jpg")
+            await message.answer_photo(
+                photo=photo,
+                caption=f"🎨 <b>Готово (бесплатно)!</b>\n\n<i>{html.escape(prompt[:200])}</i>"
+            )
+            await loading.delete()
+        except Exception as e:
+            logging.exception("Ошибка генерации (админ)")
+            await loading.edit_text(f"⚠️ Ошибка генерации: <code>{html.escape(str(e))}</code>")
+        return
+
+    # --- ПЛАТНО ДЛЯ ОСТАЛЬНЫХ ---
     status_msg = await message.answer("⏳ Создаю счёт на оплату...")
 
     try:
         invoice = await create_xrocket_invoice(PRICE_USDT, prompt)
         invoice_id = str(invoice["id"])
-        pay_link = invoice["links"]["telegramBotLink"]  # ссылка здесь
+        pay_link = invoice["links"]["telegramBotLink"]
         save_order(message.from_user.id, invoice_id, prompt)
     except Exception as e:
         logging.exception("Ошибка создания инвойса")
