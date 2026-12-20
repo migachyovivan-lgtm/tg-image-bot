@@ -23,12 +23,11 @@ CF_API_TOKEN = os.getenv("CF_API_TOKEN")
 PRICE_USDT = float(os.getenv("PRICE_USDT", "5"))
 PORT = int(os.getenv("PORT", "10000"))
 RENDER_URL = os.getenv("RENDER_EXTERNAL_URL", "")
+SHOW_PROMPT = os.getenv("SHOW_PROMPT", "1") == "1"
 
-# Поддержка нескольких админов:
-# Можно задать ADMIN_IDS=111111111,222222222
-# или отдельно ADMIN_ID и ADMIN_ID_2
+# Поддержка нескольких админов: ADMIN_IDS=111,222 или ADMIN_ID + ADMIN_ID_2
 ADMIN_IDS = set()
-for var in ("7676316580,5252657899", "ADMIN_ID", "5252657899"):
+for var in ("ADMIN_IDS", "ADMIN_ID", "ADMIN_ID_2"):
     val = os.getenv(var, "")
     for item in val.replace(" ", ",").split(","):
         if item.strip():
@@ -53,7 +52,7 @@ dp = Dispatcher()
 def is_admin(user_id: int) -> bool:
     return str(user_id) in ADMIN_IDS
 
-# --- БАЗА ЗАКАЗОВ (SQLite) ---
+# --- БАЗА ЗАКАЗОВ ---
 conn = sqlite3.connect("orders.db", check_same_thread=False)
 cursor = conn.cursor()
 cursor.execute("""
@@ -81,7 +80,7 @@ def set_status(user_id: int, status: str):
     cursor.execute("UPDATE orders SET status = ? WHERE user_id = ?", (status, user_id))
     conn.commit()
 
-# --- XROCKET PAY API ---
+# --- XROCKET ---
 def rocket_headers():
     return {
         "Authorization": f"Bearer {XROCKET_API_KEY}",
@@ -96,7 +95,7 @@ async def create_xrocket_invoice(amount: float, prompt: str):
         "numPayments": 1,
         "payCurrencies": ["USDT"],
         "description": f"Генерация изображения: {prompt[:60]}",
-        "expiresIn": 3600000  # 1 час
+        "expiresIn": 3600000
     }
     async with ClientSession() as session:
         async with session.post(url, json=payload, headers=rocket_headers()) as resp:
@@ -112,8 +111,6 @@ async def check_xrocket_payment(invoice_id: str) -> bool:
     async with ClientSession() as session:
         async with session.get(url, headers=rocket_headers(), params=params) as resp:
             if resp.status != 200:
-                text = await resp.text()
-                logging.warning(f"xRocket check {resp.status}: {text[:200]}")
                 return False
             data = await resp.json()
             for item in data.get("items", []):
@@ -121,11 +118,21 @@ async def check_xrocket_payment(invoice_id: str) -> bool:
                     return True
             return False
 
-# --- УЛУЧШЕНИЕ ПРОМПТА ЧЕРЕЗ LLAMA (перевод на английский) ---
-async def enhance_prompt_english(user_prompt: str) -> str:
+# --- УМНОЕ РАСШИРЕНИЕ ПРОМПТА (70B + FALLBACK 8B) ---
+SYSTEM_PROMPT = (
+    "You are an elite visual prompt engineer and pop-culture encyclopedia. "
+    "The user gives a short name, character, object or idea (often in Russian). "
+    "1) Identify exactly who or what it is, including fictional characters from comics, anime, games, movies, history or memes. "
+    "2) Write a precise, dense English image-generation prompt describing canon visual traits: face/mask, costume/armor, colors, accessories, pose, background, lighting, camera lens, art style and quality. "
+    "If it's a famous character like Doctor Doom, describe his silver metal mask, rivets, green hooded cloak, armor, etc. "
+    "Keep it 60–110 words. "
+    "Output ONLY the final English prompt. No explanations, no quotes, no markdown, no 'Prompt:' prefix."
+)
+
+async def call_cf_llm(model: str, user_prompt: str) -> str:
     url = (
         f"https://api.cloudflare.com/client/v4/accounts/"
-        f"{CF_ACCOUNT_ID}/ai/run/@cf/meta/llama-3.1-8b-instruct"
+        f"{CF_ACCOUNT_ID}/ai/run/{model}"
     )
     headers = {
         "Authorization": f"Bearer {CF_API_TOKEN}",
@@ -133,40 +140,47 @@ async def enhance_prompt_english(user_prompt: str) -> str:
     }
     payload = {
         "messages": [
-            {
-                "role": "system",
-                "content": (
-                    "You are an expert image prompt engineer. "
-                    "Translate the user's request into English and expand it into a detailed, "
-                    "vivid image generation prompt. Add style, lighting, composition, "
-                    "camera or art medium, and quality keywords. "
-                    "Reply with ONLY the final prompt in English, without explanations or quotes."
-                )
-            },
+            {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": user_prompt}
-        ]
+        ],
+        "max_tokens": 350,
+        "temperature": 0.4
     }
-    try:
-        async with ClientSession(timeout=ClientTimeout(total=30)) as session:
-            async with session.post(url, json=payload, headers=headers) as resp:
-                text = await resp.text()
-                if resp.status != 200:
-                    logging.warning(f"LLM enhance failed {resp.status}: {text[:200]}")
-                    return user_prompt
-                data = json.loads(text)
-                enhanced = ((data.get("result") or {}).get("response") or "").strip()
-                enhanced = enhanced.strip('"').strip("`").strip()
-                if len(enhanced) < 10:
-                    return user_prompt
-                logging.info(f"Enhanced prompt: {enhanced[:200]}")
-                return enhanced
-    except Exception as e:
-        logging.warning(f"LLM enhance exception: {e}")
-        return user_prompt
+    async with ClientSession(timeout=ClientTimeout(total=45)) as session:
+        async with session.post(url, json=payload, headers=headers) as resp:
+            text = await resp.text()
+            logging.info(f"LLM {model} HTTP {resp.status}: {text[:200]}")
+            if resp.status != 200:
+                raise Exception(f"LLM HTTP {resp.status}: {text[:200]}")
+            data = json.loads(text)
+            if not data.get("success"):
+                raise Exception(f"LLM error: {data.get('errors')}")
+            result = data.get("result") or {}
+            if isinstance(result, dict):
+                response = result.get("response", "")
+            else:
+                response = str(result)
+            return response.strip().strip('"').strip("`").strip()
 
-# --- ГЕНЕРАЦИЯ ЧЕРЕЗ CLOUDFLARE FLUX ---
-async def generate_image_bytes(prompt: str) -> bytes:
-    eng_prompt = await enhance_prompt_english(prompt)
+async def enhance_prompt(user_prompt: str) -> str:
+    # Сначала пробуем умную 70B
+    for model in (
+        "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+        "@cf/meta/llama-3.1-8b-instruct"
+    ):
+        try:
+            enhanced = await call_cf_llm(model, user_prompt)
+            enhanced = enhanced.replace("Prompt:", "").strip().strip('"')
+            if len(enhanced) >= 15:
+                logging.info(f"Enhanced via {model}: {enhanced[:250]}")
+                return enhanced[:1800]
+        except Exception as e:
+            logging.warning(f"Enhance failed on {model}: {e}")
+    return user_prompt
+
+# --- ГЕНЕРАЦИЯ FLUX ---
+async def generate_image_bytes(user_prompt: str):
+    eng_prompt = await enhance_prompt(user_prompt)
 
     url = (
         f"https://api.cloudflare.com/client/v4/accounts/"
@@ -185,26 +199,30 @@ async def generate_image_bytes(prompt: str) -> bytes:
     async with ClientSession(timeout=timeout) as session:
         async with session.post(url, json=payload, headers=headers) as resp:
             text = await resp.text()
-            logging.info(f"Cloudflare Flux HTTP {resp.status}: {text[:200]}")
+            logging.info(f"Flux HTTP {resp.status}: {text[:200]}")
             if resp.status != 200:
-                raise Exception(f"Cloudflare HTTP {resp.status}: {text[:300]}")
+                raise Exception(f"Flux HTTP {resp.status}: {text[:300]}")
             data = json.loads(text)
             if not data.get("success"):
-                raise Exception(f"Cloudflare error: {data.get('errors')}")
+                raise Exception(f"Flux error: {data.get('errors')}")
             b64_image = data["result"]["image"]
-            return base64.b64decode(b64_image)
+            return base64.b64decode(b64_image), eng_prompt
 
-# --- ХЕНДЛЕРЫ TELEGRAM ---
+def build_caption(user_prompt: str, eng_prompt: str) -> str:
+    cap = f"🎨 <b>Готово!</b>\n\n<i>{html.escape(user_prompt[:150])}</i>"
+    if SHOW_PROMPT:
+        cap += f"\n\n🧠 <b>Точное описание:</b>\n<code>{html.escape(eng_prompt[:500])}</code>"
+    return cap
+
+# --- ХЕНДЛЕРЫ ---
 @dp.message(CommandStart())
 async def start_handler(message: Message):
-    admin_note = ""
-    if is_admin(message.from_user.id):
-        admin_note = "\n\n👑 <b>У тебя админ-доступ: генерация бесплатная.</b>"
-
+    admin_note = "\n\n👑 <b>У тебя админ-доступ: генерация бесплатная.</b>" if is_admin(message.from_user.id) else ""
     await message.answer(
-        "👋 <b>Привет! Я создаю изображения по текстовому описанию.</b>\n\n"
-        f"💎 Стоимость для пользователей: <b>{PRICE_USDT} USDT</b> через xRocket.\n"
-        "🖼 Напиши, что хочешь увидеть на картинке."
+        "👋 <b>Привет! Я создаю изображения по короткому слову или описанию.</b>\n\n"
+        "Например, напиши просто <b>«доктор дум»</b> — я сам распознаю персонажа, "
+        "распишу его внешность и нарисую.\n\n"
+        f"💎 Стоимость для пользователей: <b>{PRICE_USDT} USDT</b> через xRocket."
         f"{admin_note}"
     )
 
@@ -212,9 +230,9 @@ async def start_handler(message: Message):
 async def help_handler(message: Message):
     await message.answer(
         "ℹ️ <b>Как пользоваться:</b>\n"
-        "1. Отправь описание картинки.\n"
-        "2. Нажми «Оплатить» и переведи USDT.\n"
-        "3. Нажми «Проверить оплату» — бот пришлёт изображение."
+        "1. Напиши персонажа, предмет или сцену (можно одним словом).\n"
+        "2. Бот сам доделает точное описание.\n"
+        "3. После оплаты нажми «Проверить» — получишь картинку."
     )
 
 @dp.message(F.text)
@@ -223,19 +241,19 @@ async def prompt_handler(message: Message):
         return
 
     prompt = message.text.strip()
-    if len(prompt) < 3:
-        await message.answer("⚠️ Слишком короткий запрос. Опиши картинку подробнее.")
+    if len(prompt) < 2:
+        await message.answer("⚠️ Напиши хотя бы 2 символа (например: «доктор дум»).")
         return
 
-    # --- БЕСПЛАТНО ДЛЯ АДМИНОВ (2 и более аккаунтов) ---
+    # --- БЕСПЛАТНО ДЛЯ АДМИНОВ ---
     if is_admin(message.from_user.id):
-        loading = await message.answer("👑 <b>Админ-режим:</b> улучшаю запрос и рисую, подожди 10–40 секунд...")
+        loading = await message.answer("👑 <b>Админ-режим:</b> распознаю и уточняю описание, потом рисую...")
         try:
-            img_bytes = await generate_image_bytes(prompt)
+            img_bytes, eng_prompt = await generate_image_bytes(prompt)
             photo = BufferedInputFile(img_bytes, filename="image.png")
             await message.answer_photo(
                 photo=photo,
-                caption=f"🎨 <b>Готово!</b>\n\n<i>{html.escape(prompt[:200])}</i>"
+                caption=build_caption(prompt, eng_prompt)
             )
             await loading.delete()
         except Exception as e:
@@ -263,8 +281,7 @@ async def prompt_handler(message: Message):
     await status_msg.edit_text(
         f"🖼 <b>Запрос:</b> <i>{html.escape(prompt[:150])}</i>\n\n"
         f"💎 <b>К оплате:</b> {PRICE_USDT} USDT\n"
-        f"🔢 <b>Счёт:</b> <code>{invoice_id}</code>\n\n"
-        "После оплаты нажми <b>«Я оплатил, проверить»</b>.",
+        f"🔢 <b>Счёт:</b> <code>{invoice_id}</code>",
         reply_markup=kb
     )
 
@@ -296,24 +313,24 @@ async def check_payment_handler(callback: CallbackQuery):
     else:
         await callback.answer("Генерирую...")
 
-    loading = await callback.message.answer("✅ Оплата получена! Улучшаю запрос и рисую картинку...")
+    loading = await callback.message.answer("✅ Оплата получена! Уточняю описание и рисую...")
 
     try:
-        img_bytes = await generate_image_bytes(prompt)
+        img_bytes, eng_prompt = await generate_image_bytes(prompt)
         photo = BufferedInputFile(img_bytes, filename="image.png")
         await callback.message.answer_photo(
             photo=photo,
-            caption=f"🎨 <b>Готово!</b>\n\n<i>{html.escape(prompt[:200])}</i>"
+            caption=build_caption(prompt, eng_prompt)
         )
         await loading.delete()
     except Exception as e:
         logging.exception("Ошибка генерации")
         await loading.edit_text(
             f"⚠️ Оплата прошла, но генерация не удалась: <code>{html.escape(str(e))}</code>\n"
-            "Нажми «Я оплатил, проверить» ещё раз — повторная оплата не потребуется."
+            "Нажми «Я оплатил, проверить» ещё раз."
         )
 
-# --- ВЕБ-СЕРВЕР ДЛЯ RENDER (чтобы не засыпал) ---
+# --- ВЕБ-СЕРВЕР ДЛЯ RENDER ---
 async def health(request):
     return web.Response(text="Bot is alive")
 
