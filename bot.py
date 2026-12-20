@@ -110,7 +110,54 @@ async def check_xrocket_payment(invoice_id: str) -> bool:
             return False
 
 # --- ГЕНЕРАЦИЯ ЧЕРЕЗ CLOUDFLARE WORKERS AI ---
+async def enhance_prompt_english(user_prompt: str) -> str:
+    """Переводит запрос на английский и превращает в детальный промпт."""
+    url = (
+        f"https://api.cloudflare.com/client/v4/accounts/"
+        f"{CF_ACCOUNT_ID}/ai/run/@cf/meta/llama-3.1-8b-instruct"
+    )
+    headers = {
+        "Authorization": f"Bearer {CF_API_TOKEN}",
+        "Content-Type": "application/json"
+    }
+    payload = {
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "You are an expert image prompt engineer. "
+                    "Translate the user's request into English and expand it into a detailed, "
+                    "vivid image generation prompt. Add style, lighting, composition, "
+                    "camera/art medium, and quality keywords. "
+                    "Reply with ONLY the final prompt in English, no explanations, no quotes."
+                )
+            },
+            {"role": "user", "content": user_prompt}
+        ]
+    }
+    try:
+        async with ClientSession(timeout=ClientTimeout(total=30)) as session:
+            async with session.post(url, json=payload, headers=headers) as resp:
+                text = await resp.text()
+                if resp.status != 200:
+                    logging.warning(f"LLM enhance failed {resp.status}: {text[:200]}")
+                    return user_prompt  # fallback — рисуем как есть
+                data = json.loads(text)
+                enhanced = (data.get("result") or {}).get("response", "").strip()
+                enhanced = enhanced.strip('"').strip()
+                if len(enhanced) < 10:
+                    return user_prompt
+                logging.info(f"Enhanced prompt: {enhanced[:200]}")
+                return enhanced
+    except Exception as e:
+        logging.warning(f"LLM enhance exception: {e}")
+        return user_prompt
+
 async def generate_image_bytes(prompt: str) -> bytes:
+    # 1. Переводим и улучшаем промпт
+    eng_prompt = await enhance_prompt_english(prompt)
+
+    # 2. Генерируем картинку FLUX в 8 шагов (максимум для schnell)
     url = (
         f"https://api.cloudflare.com/client/v4/accounts/"
         f"{CF_ACCOUNT_ID}/ai/run/@cf/black-forest-labs/flux-1-schnell"
@@ -120,14 +167,14 @@ async def generate_image_bytes(prompt: str) -> bytes:
         "Content-Type": "application/json"
     }
     payload = {
-        "prompt": prompt[:2048],
-        "steps": 4
+        "prompt": eng_prompt[:2048],
+        "steps": 8
     }
-    timeout = ClientTimeout(total=90)
+    timeout = ClientTimeout(total=120)
     async with ClientSession(timeout=timeout) as session:
         async with session.post(url, json=payload, headers=headers) as resp:
             text = await resp.text()
-            logging.info(f"Cloudflare HTTP {resp.status}: {text[:200]}")
+            logging.info(f"Cloudflare Flux HTTP {resp.status}: {text[:200]}")
             if resp.status != 200:
                 raise Exception(f"Cloudflare HTTP {resp.status}: {text[:300]}")
             data = json.loads(text)
@@ -135,7 +182,6 @@ async def generate_image_bytes(prompt: str) -> bytes:
                 raise Exception(f"Cloudflare error: {data.get('errors')}")
             b64_image = data["result"]["image"]
             return base64.b64decode(b64_image)
-
 # --- ХЕНДЛЕРЫ TELEGRAM ---
 @dp.message(CommandStart())
 async def start_handler(message: Message):
