@@ -20,10 +20,19 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 XROCKET_API_KEY = os.getenv("XROCKET_API_KEY")
 CF_ACCOUNT_ID = os.getenv("CF_ACCOUNT_ID")
 CF_API_TOKEN = os.getenv("CF_API_TOKEN")
-ADMIN_ID = os.getenv("ADMIN_ID", "").strip()
 PRICE_USDT = float(os.getenv("PRICE_USDT", "5"))
 PORT = int(os.getenv("PORT", "10000"))
 RENDER_URL = os.getenv("RENDER_EXTERNAL_URL", "")
+
+# Поддержка нескольких админов:
+# Можно задать ADMIN_IDS=111111111,222222222
+# или отдельно ADMIN_ID и ADMIN_ID_2
+ADMIN_IDS = set()
+for var in ("7676316580,5252657899", "ADMIN_ID", "5252657899"):
+    val = os.getenv(var, "")
+    for item in val.replace(" ", ",").split(","):
+        if item.strip():
+            ADMIN_IDS.add(item.strip())
 
 if not BOT_TOKEN:
     raise ValueError("Не задан BOT_TOKEN")
@@ -40,6 +49,9 @@ bot = Bot(
     default=DefaultBotProperties(parse_mode=ParseMode.HTML)
 )
 dp = Dispatcher()
+
+def is_admin(user_id: int) -> bool:
+    return str(user_id) in ADMIN_IDS
 
 # --- БАЗА ЗАКАЗОВ (SQLite) ---
 conn = sqlite3.connect("orders.db", check_same_thread=False)
@@ -84,7 +96,7 @@ async def create_xrocket_invoice(amount: float, prompt: str):
         "numPayments": 1,
         "payCurrencies": ["USDT"],
         "description": f"Генерация изображения: {prompt[:60]}",
-        "expiresIn": 3600000  # 1 час в миллисекундах
+        "expiresIn": 3600000  # 1 час
     }
     async with ClientSession() as session:
         async with session.post(url, json=payload, headers=rocket_headers()) as resp:
@@ -109,9 +121,8 @@ async def check_xrocket_payment(invoice_id: str) -> bool:
                     return True
             return False
 
-# --- ГЕНЕРАЦИЯ ЧЕРЕЗ CLOUDFLARE WORKERS AI ---
+# --- УЛУЧШЕНИЕ ПРОМПТА ЧЕРЕЗ LLAMA (перевод на английский) ---
 async def enhance_prompt_english(user_prompt: str) -> str:
-    """Переводит запрос на английский и превращает в детальный промпт."""
     url = (
         f"https://api.cloudflare.com/client/v4/accounts/"
         f"{CF_ACCOUNT_ID}/ai/run/@cf/meta/llama-3.1-8b-instruct"
@@ -128,8 +139,8 @@ async def enhance_prompt_english(user_prompt: str) -> str:
                     "You are an expert image prompt engineer. "
                     "Translate the user's request into English and expand it into a detailed, "
                     "vivid image generation prompt. Add style, lighting, composition, "
-                    "camera/art medium, and quality keywords. "
-                    "Reply with ONLY the final prompt in English, no explanations, no quotes."
+                    "camera or art medium, and quality keywords. "
+                    "Reply with ONLY the final prompt in English, without explanations or quotes."
                 )
             },
             {"role": "user", "content": user_prompt}
@@ -141,10 +152,10 @@ async def enhance_prompt_english(user_prompt: str) -> str:
                 text = await resp.text()
                 if resp.status != 200:
                     logging.warning(f"LLM enhance failed {resp.status}: {text[:200]}")
-                    return user_prompt  # fallback — рисуем как есть
+                    return user_prompt
                 data = json.loads(text)
-                enhanced = (data.get("result") or {}).get("response", "").strip()
-                enhanced = enhanced.strip('"').strip()
+                enhanced = ((data.get("result") or {}).get("response") or "").strip()
+                enhanced = enhanced.strip('"').strip("`").strip()
                 if len(enhanced) < 10:
                     return user_prompt
                 logging.info(f"Enhanced prompt: {enhanced[:200]}")
@@ -153,11 +164,10 @@ async def enhance_prompt_english(user_prompt: str) -> str:
         logging.warning(f"LLM enhance exception: {e}")
         return user_prompt
 
+# --- ГЕНЕРАЦИЯ ЧЕРЕЗ CLOUDFLARE FLUX ---
 async def generate_image_bytes(prompt: str) -> bytes:
-    # 1. Переводим и улучшаем промпт
     eng_prompt = await enhance_prompt_english(prompt)
 
-    # 2. Генерируем картинку FLUX в 8 шагов (максимум для schnell)
     url = (
         f"https://api.cloudflare.com/client/v4/accounts/"
         f"{CF_ACCOUNT_ID}/ai/run/@cf/black-forest-labs/flux-1-schnell"
@@ -171,6 +181,7 @@ async def generate_image_bytes(prompt: str) -> bytes:
         "steps": 8
     }
     timeout = ClientTimeout(total=120)
+
     async with ClientSession(timeout=timeout) as session:
         async with session.post(url, json=payload, headers=headers) as resp:
             text = await resp.text()
@@ -182,11 +193,14 @@ async def generate_image_bytes(prompt: str) -> bytes:
                 raise Exception(f"Cloudflare error: {data.get('errors')}")
             b64_image = data["result"]["image"]
             return base64.b64decode(b64_image)
+
 # --- ХЕНДЛЕРЫ TELEGRAM ---
 @dp.message(CommandStart())
 async def start_handler(message: Message):
-    is_admin = str(message.from_user.id) == ADMIN_ID
-    admin_note = "\n\n👑 <b>У тебя админ-доступ: генерация бесплатная.</b>" if is_admin else ""
+    admin_note = ""
+    if is_admin(message.from_user.id):
+        admin_note = "\n\n👑 <b>У тебя админ-доступ: генерация бесплатная.</b>"
+
     await message.answer(
         "👋 <b>Привет! Я создаю изображения по текстовому описанию.</b>\n\n"
         f"💎 Стоимость для пользователей: <b>{PRICE_USDT} USDT</b> через xRocket.\n"
@@ -213,12 +227,12 @@ async def prompt_handler(message: Message):
         await message.answer("⚠️ Слишком короткий запрос. Опиши картинку подробнее.")
         return
 
-    # Бесплатно для админа
-    if str(message.from_user.id) == ADMIN_ID:
-        loading = await message.answer("👑 <b>Админ-режим:</b> генерирую бесплатно, подожди 10–30 секунд...")
+    # --- БЕСПЛАТНО ДЛЯ АДМИНОВ (2 и более аккаунтов) ---
+    if is_admin(message.from_user.id):
+        loading = await message.answer("👑 <b>Админ-режим:</b> улучшаю запрос и рисую, подожди 10–40 секунд...")
         try:
             img_bytes = await generate_image_bytes(prompt)
-            photo = BufferedInputFile(img_bytes, filename="image.jpg")
+            photo = BufferedInputFile(img_bytes, filename="image.png")
             await message.answer_photo(
                 photo=photo,
                 caption=f"🎨 <b>Готово!</b>\n\n<i>{html.escape(prompt[:200])}</i>"
@@ -229,7 +243,7 @@ async def prompt_handler(message: Message):
             await loading.edit_text(f"⚠️ Ошибка генерации: <code>{html.escape(str(e))}</code>")
         return
 
-    # Платно для остальных
+    # --- ПЛАТНО ДЛЯ ОСТАЛЬНЫХ ---
     status_msg = await message.answer("⏳ Создаю счёт на оплату...")
 
     try:
@@ -259,12 +273,11 @@ async def check_payment_handler(callback: CallbackQuery):
     user_id = callback.from_user.id
     order = get_order(user_id)
     if not order:
-        await callback.answer("Счёт не найден. Отправьте запрос заново.", show_alert=True)
+        await callback.answer("Счёт не найден. Отправь запрос заново.", show_alert=True)
         return
 
     invoice_id, prompt, status = order
 
-    # Если уже оплачен — просто пробуем сгенерировать ещё раз (повтор при сбое)
     if status != "paid":
         await callback.answer("Проверяю оплату...")
         try:
@@ -283,11 +296,11 @@ async def check_payment_handler(callback: CallbackQuery):
     else:
         await callback.answer("Генерирую...")
 
-    loading = await callback.message.answer("✅ Оплата получена! Рисую картинку, подожди 10–30 секунд...")
+    loading = await callback.message.answer("✅ Оплата получена! Улучшаю запрос и рисую картинку...")
 
     try:
         img_bytes = await generate_image_bytes(prompt)
-        photo = BufferedInputFile(img_bytes, filename="image.jpg")
+        photo = BufferedInputFile(img_bytes, filename="image.png")
         await callback.message.answer_photo(
             photo=photo,
             caption=f"🎨 <b>Готово!</b>\n\n<i>{html.escape(prompt[:200])}</i>"
@@ -309,7 +322,7 @@ async def self_ping():
         return
     async with ClientSession() as session:
         while True:
-            await asyncio.sleep(600)  # каждые 10 минут
+            await asyncio.sleep(600)
             try:
                 async with session.get(RENDER_URL, timeout=15) as resp:
                     logging.info(f"Self-ping: {resp.status}")
