@@ -1,286 +1,597 @@
 import asyncio
 import base64
+import contextlib
 import html
 import json
 import logging
 import os
-import sqlite3
-from datetime import datetime
+import time
+from datetime import datetime, timedelta, timezone
+from typing import Optional
+
+import aiosqlite
 from aiohttp import web, ClientSession, ClientTimeout
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.filters import CommandStart, Command
+from aiogram.filters import CommandStart
 from aiogram.types import (
     Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton,
-    BufferedInputFile
+    BufferedInputFile, BotCommand,
 )
 
-# --- НАСТРОЙКИ ---
+# ═══════════════════════════════════════════════════════════
+#                        CONFIG
+# ═══════════════════════════════════════════════════════════
 IMAGE_BOT_TOKEN = os.getenv("IMAGE_BOT_TOKEN") or os.getenv("BOT_TOKEN")
 PARTNER_BOT_TOKEN = os.getenv("PARTNER_BOT_TOKEN")
 XROCKET_API_KEY = os.getenv("XROCKET_API_KEY")
 CF_ACCOUNT_ID = os.getenv("CF_ACCOUNT_ID")
 CF_API_TOKEN = os.getenv("CF_API_TOKEN")
+
 PRICE_USDT = float(os.getenv("PRICE_USDT", "5"))
 REFERRAL_PERCENT = float(os.getenv("REFERRAL_PERCENT", "20"))
 MIN_WITHDRAW = float(os.getenv("MIN_WITHDRAW", "1"))
+FREE_TRIAL = int(os.getenv("FREE_TRIAL", "1"))
 PORT = int(os.getenv("PORT", "10000"))
 RENDER_URL = os.getenv("RENDER_EXTERNAL_URL", "")
 SHOW_PROMPT = os.getenv("SHOW_PROMPT", "1") == "1"
+RATE_LIMIT_COUNT = int(os.getenv("RATE_LIMIT_COUNT", "3"))
+RATE_LIMIT_WINDOW = int(os.getenv("RATE_LIMIT_WINDOW", "30"))
+DB_PATH = os.getenv("DB_PATH", "orders.db")
 
-ADMIN_IDS = set()
+ADMIN_IDS: set[str] = set()
 for var in ("ADMIN_IDS", "ADMIN_ID", "ADMIN_ID_2"):
-    val = os.getenv(var, "")
-    for item in val.replace(" ", ",").split(","):
+    for item in os.getenv(var, "").replace(" ", ",").split(","):
         if item.strip():
             ADMIN_IDS.add(item.strip())
 
-if not IMAGE_BOT_TOKEN:
-    raise ValueError("Не задан IMAGE_BOT_TOKEN (или BOT_TOKEN)")
-if not PARTNER_BOT_TOKEN:
-    raise ValueError("Не задан PARTNER_BOT_TOKEN")
-if not XROCKET_API_KEY or not CF_ACCOUNT_ID or not CF_API_TOKEN:
-    raise ValueError("Не заданы XROCKET_API_KEY / CF_ACCOUNT_ID / CF_API_TOKEN")
+for name, val in [
+    ("IMAGE_BOT_TOKEN", IMAGE_BOT_TOKEN), ("PARTNER_BOT_TOKEN", PARTNER_BOT_TOKEN),
+    ("XROCKET_API_KEY", XROCKET_API_KEY), ("CF_ACCOUNT_ID", CF_ACCOUNT_ID),
+    ("CF_API_TOKEN", CF_API_TOKEN),
+]:
+    if not val:
+        raise ValueError(f"Не задано: {name}")
 
 XROCKET_BASE = "https://pay.api.xrocket.exchange/api/v1"
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-
-image_bot = Bot(
-    token=IMAGE_BOT_TOKEN,
-    default=DefaultBotProperties(parse_mode=ParseMode.HTML)
-)
-partner_bot = Bot(
-    token=PARTNER_BOT_TOKEN,
-    default=DefaultBotProperties(parse_mode=ParseMode.HTML)
-)
-image_dp = Dispatcher()
-partner_dp = Dispatcher()
+logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(name)s | %(message)s")
+log = logging.getLogger("aura")
 
 def is_admin(user_id: int) -> bool:
     return str(user_id) in ADMIN_IDS
 
-# --- БАЗА ДАННЫХ (общая для двух ботов) ---
-conn = sqlite3.connect("orders.db", check_same_thread=False)
-cursor = conn.cursor()
+def now_iso() -> str:
+    return datetime.now(timezone.utc).replace(tzinfo=None).strftime("%Y-%m-%dT%H:%M:%S")
 
-cursor.execute("""
-CREATE TABLE IF NOT EXISTS orders (
-    user_id INTEGER PRIMARY KEY,
-    invoice_id TEXT,
-    prompt TEXT,
-    status TEXT DEFAULT 'pending'
-)
-""")
+def price_str() -> str:
+    return f"{PRICE_USDT:g}"
 
-cursor.execute("""
-CREATE TABLE IF NOT EXISTS users (
-    user_id INTEGER PRIMARY KEY,
-    username TEXT,
-    referrer_id INTEGER,
-    balance REAL DEFAULT 0.0,
-    xrocket_username TEXT,
-    wallet_address TEXT,
-    created_at TEXT
-)
-""")
+# ═══════════════════════════════════════════════════════════
+#                        BOTS
+# ═══════════════════════════════════════════════════════════
+image_bot = Bot(IMAGE_BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+partner_bot = Bot(PARTNER_BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+image_dp = Dispatcher()
+partner_dp = Dispatcher()
 
-cursor.execute("""
-CREATE TABLE IF NOT EXISTS payout_queue (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id INTEGER,
-    amount REAL,
-    xrocket_username TEXT,
-    wallet_address TEXT,
-    status TEXT DEFAULT 'pending',
-    created_at TEXT
-)
-""")
-conn.commit()
+# ═══════════════════════════════════════════════════════════
+#                        DATABASE
+# ═══════════════════════════════════════════════════════════
+class DB:
+    def __init__(self, path: str):
+        self.path = path
+        self._conn: Optional[aiosqlite.Connection] = None
+        self._lock = asyncio.Lock()
 
-user_states = {}
+    async def connect(self):
+        self._conn = await aiosqlite.connect(self.path)
+        self._conn.row_factory = aiosqlite.Row
+        await self._conn.execute("PRAGMA journal_mode=WAL")
+        await self._conn.execute("PRAGMA synchronous=NORMAL")
+        await self._conn.execute("PRAGMA busy_timeout=5000")
+        await self._conn.execute("PRAGMA foreign_keys=ON")
+        await self._init_schema()
 
-def get_user(user_id: int):
-    cursor.execute(
-        "SELECT user_id, username, referrer_id, balance, xrocket_username, wallet_address "
-        "FROM users WHERE user_id = ?", (user_id,)
-    )
-    return cursor.fetchone()
+    async def close(self):
+        if self._conn:
+            await self._conn.close()
 
-def save_user(user_id: int, username: str, referrer_id: int = None):
-    cursor.execute("SELECT user_id FROM users WHERE user_id = ?", (user_id,))
-    if cursor.fetchone():
-        cursor.execute("UPDATE users SET username = ? WHERE user_id = ?", (username, user_id))
-    else:
-        cursor.execute(
-            "INSERT INTO users (user_id, username, referrer_id, created_at) VALUES (?, ?, ?, ?)",
-            (user_id, username, referrer_id, datetime.now().isoformat())
-        )
-    conn.commit()
+    async def _init_schema(self):
+        await self._conn.executescript("""
+            CREATE TABLE IF NOT EXISTS users (
+                user_id INTEGER PRIMARY KEY,
+                username TEXT,
+                referrer_id INTEGER,
+                balance REAL DEFAULT 0.0,
+                xrocket_username TEXT,
+                wallet_address TEXT,
+                preferred_style TEXT DEFAULT 'auto',
+                free_gens INTEGER DEFAULT 0,
+                created_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS orders (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                invoice_id TEXT UNIQUE,
+                prompt TEXT,
+                style TEXT DEFAULT 'auto',
+                status TEXT DEFAULT 'pending',
+                generated INTEGER DEFAULT 0,
+                created_at TEXT,
+                paid_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status);
+            CREATE INDEX IF NOT EXISTS idx_orders_user ON orders(user_id);
+            CREATE TABLE IF NOT EXISTS payments (
+                invoice_id TEXT PRIMARY KEY,
+                user_id INTEGER,
+                amount REAL,
+                created_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS referral_earnings (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                referrer_id INTEGER,
+                from_user_id INTEGER,
+                invoice_id TEXT,
+                amount REAL,
+                created_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS image_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER,
+                prompt TEXT,
+                eng_prompt TEXT,
+                style TEXT,
+                file_id TEXT,
+                created_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_history_user ON image_history(user_id);
+            CREATE TABLE IF NOT EXISTS payouts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER,
+                amount REAL,
+                xrocket_username TEXT,
+                wallet_address TEXT,
+                status TEXT DEFAULT 'pending',
+                created_at TEXT,
+                processed_at TEXT,
+                error TEXT
+            );
+        """)
+        await self._conn.commit()
 
-def add_balance(user_id: int, amount: float):
-    cursor.execute("UPDATE users SET balance = balance + ? WHERE user_id = ?", (amount, user_id))
-    conn.commit()
+    async def execute(self, sql: str, params: tuple = ()):
+        async with self._lock:
+            cur = await self._conn.execute(sql, params)
+            await self._conn.commit()
+            return cur
 
-def deduct_balance(user_id: int, amount: float):
-    cursor.execute("UPDATE users SET balance = balance - ? WHERE user_id = ?", (amount, user_id))
-    conn.commit()
+    async def fetchone(self, sql: str, params: tuple = ()):
+        async with self._lock:
+            async with self._conn.execute(sql, params) as cur:
+                return await cur.fetchone()
 
-def set_payout_details(user_id: int, xrocket_username: str = None, wallet_address: str = None):
-    if xrocket_username is not None:
-        cursor.execute("UPDATE users SET xrocket_username = ? WHERE user_id = ?", (xrocket_username, user_id))
-    if wallet_address is not None:
-        cursor.execute("UPDATE users SET wallet_address = ? WHERE user_id = ?", (wallet_address, user_id))
-    conn.commit()
+    async def fetchall(self, sql: str, params: tuple = ()):
+        async with self._lock:
+            async with self._conn.execute(sql, params) as cur:
+                return await cur.fetchall()
 
-def get_referrer(user_id: int):
-    cursor.execute("SELECT referrer_id FROM users WHERE user_id = ?", (user_id,))
-    row = cursor.fetchone()
-    return row[0] if row else None
+db = DB(DB_PATH)
 
-def get_referral_count(user_id: int) -> int:
-    cursor.execute("SELECT COUNT(*) FROM users WHERE referrer_id = ?", (user_id,))
-    return cursor.fetchone()[0]
+# ═══════════════════════════════════════════════════════════
+#              STATE + RATE LIMIT
+# ═══════════════════════════════════════════════════════════
+class StateManager:
+    TTL = 600
+    def __init__(self):
+        self._s: dict[int, tuple[str, float]] = {}
 
-def add_payout_request(user_id: int, amount: float, xrocket_username: str, wallet_address: str):
-    cursor.execute(
-        "INSERT INTO payout_queue (user_id, amount, xrocket_username, wallet_address, created_at) "
-        "VALUES (?, ?, ?, ?, ?)",
-        (user_id, amount, xrocket_username, wallet_address, datetime.now().isoformat())
-    )
-    conn.commit()
+    def set(self, uid: int, state: str):
+        self._s[uid] = (state, time.time() + self.TTL)
 
-def get_pending_payouts():
-    cursor.execute(
-        "SELECT id, user_id, amount, xrocket_username, wallet_address "
-        "FROM payout_queue WHERE status = 'pending' ORDER BY id"
-    )
-    return cursor.fetchall()
+    def get(self, uid: int) -> Optional[str]:
+        v = self._s.get(uid)
+        if not v:
+            return None
+        if v[1] < time.time():
+            self._s.pop(uid, None)
+            return None
+        return v[0]
 
-def mark_payout_done(payout_id: int, status: str = "done"):
-    cursor.execute("UPDATE payout_queue SET status = ? WHERE id = ?", (status, payout_id))
-    conn.commit()
+    def pop(self, uid: int):
+        self._s.pop(uid, None)
 
-# --- XROCKET: ИНВОЙСЫ ---
-def rocket_headers():
+states = StateManager()
+
+class RateLimiter:
+    def __init__(self, count: int, window: int):
+        self.count = count
+        self.window = window
+        self._buckets: dict[int, list[float]] = {}
+
+    def allow(self, uid: int) -> bool:
+        now = time.time()
+        arr = [t for t in self._buckets.get(uid, []) if now - t < self.window]
+        if len(arr) >= self.count:
+            self._buckets[uid] = arr
+            return False
+        arr.append(now)
+        self._buckets[uid] = arr
+        return True
+
+rate_limiter = RateLimiter(RATE_LIMIT_COUNT, RATE_LIMIT_WINDOW)
+
+# ═══════════════════════════════════════════════════════════
+#                    xROCKET CLIENT
+# ═══════════════════════════════════════════════════════════
+def _rocket_headers():
     return {"Authorization": f"Bearer {XROCKET_API_KEY}", "Content-Type": "application/json"}
 
-async def create_xrocket_invoice(amount: float, prompt: str):
-    url = f"{XROCKET_BASE}/invoices"
+async def create_invoice(amount: float, prompt: str) -> dict:
     payload = {
-        "priceAmount": str(amount),
+        "priceAmount": f"{amount:g}",
         "priceCurrency": "USDT",
         "numPayments": 1,
         "payCurrencies": ["USDT"],
         "description": f"AURA AI: {prompt[:60]}",
-        "expiresIn": 3600000
+        "expiresIn": 3600000,
     }
-    async with ClientSession() as session:
-        async with session.post(url, json=payload, headers=rocket_headers()) as resp:
-            text = await resp.text()
-            if resp.status != 201:
-                raise Exception(f"xRocket invoice HTTP {resp.status}: {text[:250]}")
-            return await resp.json()
+    async with ClientSession(timeout=ClientTimeout(total=20)) as s:
+        async with s.post(f"{XROCKET_BASE}/invoices", json=payload, headers=_rocket_headers()) as r:
+            text = await r.text()
+            if r.status != 201:
+                raise RuntimeError(f"invoice HTTP {r.status}: {text[:250]}")
+            return await r.json()
 
-async def check_xrocket_payment(invoice_id: str) -> bool:
-    url = f"{XROCKET_BASE}/invoice/payments"
-    params = {"invoiceId": invoice_id}
-    async with ClientSession() as session:
-        async with session.get(url, headers=rocket_headers(), params=params) as resp:
-            if resp.status != 200:
+async def check_payment(invoice_id: str) -> bool:
+    async with ClientSession(timeout=ClientTimeout(total=15)) as s:
+        async with s.get(
+            f"{XROCKET_BASE}/invoice/payments",
+            headers=_rocket_headers(),
+            params={"invoiceId": invoice_id},
+        ) as r:
+            if r.status != 200:
                 return False
-            data = await resp.json()
-            for item in data.get("items", []):
-                if item.get("status") in ("paid", "completed"):
-                    return True
-            return False
+            data = await r.json()
+            return any(p.get("status") in ("paid", "completed") for p in data.get("items", []))
 
-# --- XROCKET: ВЫПЛАТЫ ---
-async def rocket_payout(target: str, target_type: str, asset: str, amount: float, client_payout_id: str):
-    url = f"{XROCKET_BASE}/payouts"
+async def rocket_payout(target: str, target_type: str, amount: float, client_payout_id: str) -> dict:
     payload = {
         "clientPayoutId": client_payout_id,
         "target": target,
         "targetType": target_type,
-        "asset": asset,
-        "amount": str(amount),
-        "description": "AURA Partners: реферальная выплата"
+        "asset": "USDT",
+        "amount": f"{amount:g}",
+        "description": "AURA Partners — реф. выплата",
     }
-    async with ClientSession() as session:
-        async with session.post(url, json=payload, headers=rocket_headers()) as resp:
-            text = await resp.text()
-            logging.info(f"xRocket payout {resp.status}: {text[:300]}")
-            if resp.status != 201:
-                raise Exception(f"Payout HTTP {resp.status}: {text[:250]}")
-            return await resp.json()
+    async with ClientSession(timeout=ClientTimeout(total=30)) as s:
+        async with s.post(f"{XROCKET_BASE}/payouts", json=payload, headers=_rocket_headers()) as r:
+            text = await r.text()
+            log.info("xRocket payout %s: %s", r.status, text[:300])
+            if r.status != 201:
+                raise RuntimeError(f"payout HTTP {r.status}: {text[:250]}")
+            return await r.json()
 
-# --- ГЕНЕРАЦИЯ ---
+# ═══════════════════════════════════════════════════════════
+#                    CLOUDFLARE AI
+# ═══════════════════════════════════════════════════════════
 SYSTEM_PROMPT = (
     "You are an elite visual prompt engineer and pop-culture encyclopedia. "
     "The user gives a short name, character, object or idea (often in Russian). "
-    "1) Identify exactly who or what it is, including fictional characters from comics, anime, games, movies, history or memes. "
-    "2) Write a precise, dense English image-generation prompt describing canon visual traits: face/mask, costume/armor, colors, accessories, pose, background, lighting, camera lens, art style and quality. "
+    "1) Identify exactly who/what it is (comics, anime, games, movies, history, memes). "
+    "2) Write a precise, dense English image-generation prompt describing canon visual traits: "
+    "face/mask, costume/armor, colors, accessories, pose, background, lighting, camera lens, art style, quality. "
     "Keep it 60–110 words. Output ONLY the final English prompt. No explanations, no quotes, no markdown."
 )
 
-async def enhance_prompt(user_prompt: str) -> str:
-    url = (
-        f"https://api.cloudflare.com/client/v4/accounts/"
-        f"{CF_ACCOUNT_ID}/ai/run/@cf/meta/llama-3.3-70b-instruct-fp8-fast"
-    )
-    headers = {"Authorization": f"Bearer {CF_API_TOKEN}", "Content-Type": "application/json"}
+STYLES = {
+    "auto": ("🤖 Авто", ""),
+    "realistic": ("📷 Фотореализм", "Photorealistic, hyper-detailed, 8K, professional photography, natural lighting."),
+    "anime": ("🌸 Аниме", "Anime style, vibrant colors, dynamic pose, studio quality, cel shading."),
+    "cinematic": ("🎬 Кино", "Cinematic movie poster, dramatic lighting, epic composition, film grain, anamorphic lens."),
+    "3d": ("🧊 3D-рендер", "3D render, Pixar/Octane style, subsurface scattering, soft studio lighting."),
+    "cyberpunk": ("🌃 Киберпанк", "Cyberpunk aesthetic, neon lights, rain, holographic reflections, futuristic city."),
+    "dark": ("🌑 Дарк-фэнтези", "Dark fantasy, gothic, moody, atmospheric, epic, oil painting texture."),
+}
+
+EXAMPLES = [
+    ("🦸 Доктор Дум", "doctor doom"),
+    ("🌆 Киберпанк-Токио", "cyberpunk tokyo at night"),
+    ("🐉 Древний дракон", "ancient red dragon flying over mountains"),
+    ("🎭 Джокер", "joker from DC comics"),
+    ("🌸 Аниме-девушка", "anime girl with pink hair and katana"),
+    ("🚀 Космонавт", "cosmonaut floating near saturn"),
+]
+
+async def enhance_prompt(user_prompt: str, style: str) -> str:
+    style_suffix = STYLES.get(style, ("", ""))[1]
+    sys_prompt = SYSTEM_PROMPT + (f" Additional style requirement: {style_suffix}" if style_suffix else "")
+    url = f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/ai/run/@cf/meta/llama-3.3-70b-instruct-fp8-fast"
     payload = {
         "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": user_prompt}
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": user_prompt},
         ],
         "max_tokens": 320,
-        "temperature": 0.4
+        "temperature": 0.4,
     }
     try:
-        async with ClientSession(timeout=ClientTimeout(total=45)) as session:
-            async with session.post(url, json=payload, headers=headers) as resp:
-                if resp.status != 200:
+        async with ClientSession(timeout=ClientTimeout(total=45)) as s:
+            async with s.post(url, json=payload, headers={"Authorization": f"Bearer {CF_API_TOKEN}"}) as r:
+                if r.status != 200:
                     return user_prompt
-                data = await resp.json()
+                data = await r.json()
                 res = ((data.get("result") or {}).get("response") or "").strip().strip('"')
                 return res[:1800] if len(res) > 15 else user_prompt
-    except Exception:
+    except Exception as e:
+        log.warning("enhance_prompt failed: %s", e)
         return user_prompt
 
-async def generate_image_bytes(user_prompt: str):
-    eng_prompt = await enhance_prompt(user_prompt)
-    url = (
-        f"https://api.cloudflare.com/client/v4/accounts/"
-        f"{CF_ACCOUNT_ID}/ai/run/@cf/black-forest-labs/flux-1-schnell"
-    )
-    headers = {"Authorization": f"Bearer {CF_API_TOKEN}", "Content-Type": "application/json"}
-    payload = {"prompt": eng_prompt[:2048], "steps": 8}
-    async with ClientSession(timeout=ClientTimeout(total=120)) as session:
-        async with session.post(url, json=payload, headers=headers) as resp:
-            text = await resp.text()
-            if resp.status != 200:
-                raise Exception(f"Flux HTTP {resp.status}: {text[:250]}")
+async def generate_image(user_prompt: str, style: str) -> tuple[bytes, str]:
+    eng = await enhance_prompt(user_prompt, style)
+    url = f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/ai/run/@cf/black-forest-labs/flux-1-schnell"
+    async with ClientSession(timeout=ClientTimeout(total=120)) as s:
+        async with s.post(
+            url, json={"prompt": eng[:2048], "steps": 8},
+            headers={"Authorization": f"Bearer {CF_API_TOKEN}"},
+        ) as r:
+            text = await r.text()
+            if r.status != 200:
+                raise RuntimeError(f"Flux HTTP {r.status}: {text[:250]}")
             data = json.loads(text)
             if not data.get("success"):
-                raise Exception(f"Flux error: {data.get('errors')}")
-            return base64.b64decode(data["result"]["image"]), eng_prompt
+                raise RuntimeError(f"Flux error: {data.get('errors')}")
+            return base64.b64decode(data["result"]["image"]), eng
 
-def build_caption(user_prompt: str, eng_prompt: str) -> str:
-    cap = f"🎨 <b>AURA AI • Результат</b>\n\n<i>{html.escape(user_prompt[:150])}</i>"
+def build_caption(user_prompt: str, eng: str, style: str) -> str:
+    style_label = STYLES.get(style, ("✨", ""))[0]
+    cap = (
+        f"✨ <b>AURA AI</b> · {style_label}\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"<i>{html.escape(user_prompt[:150])}</i>"
+    )
     if SHOW_PROMPT:
-        cap += f"\n\n<blockquote>🧠 {html.escape(eng_prompt[:450])}</blockquote>"
+        cap += f"\n\n<blockquote>🧠 {html.escape(eng[:450])}</blockquote>"
     return cap
 
-# ============================================================
-#                    БОТ №1 — ГЕНЕРАТОР
-# ============================================================
-def image_menu_kb():
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="✨ Как это работает", callback_data="how_it_works")],
-        [InlineKeyboardButton(text="👥 Партнёрам", callback_data="go_partner_info")]
+# ═══════════════════════════════════════════════════════════
+#                    CORE LOGIC
+# ═══════════════════════════════════════════════════════════
+async def ensure_user(user_id: int, username: str, referrer_id: Optional[int] = None):
+    row = await db.fetchone("SELECT user_id FROM users WHERE user_id=?", (user_id,))
+    if row:
+        await db.execute("UPDATE users SET username=? WHERE user_id=?", (username, user_id))
+    else:
+        await db.execute(
+            "INSERT INTO users (user_id, username, referrer_id, free_gens, created_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (user_id, username, referrer_id, FREE_TRIAL, now_iso()),
+        )
+
+async def generate_and_send(user_id: int, prompt: str, style: str) -> bool:
+    loading = None
+    try:
+        loading = await image_bot.send_message(
+            user_id,
+            f"🎨 <b>AURA рисует...</b>\n<i>{html.escape(prompt[:80])}</i>"
+        )
+        img_bytes, eng = await generate_image(prompt, style)
+        photo = BufferedInputFile(img_bytes, filename="aura.png")
+        sent = await image_bot.send_photo(
+            user_id, photo=photo,
+            caption=build_caption(prompt, eng, style),
+        )
+        await db.execute(
+            "INSERT INTO image_history (user_id, prompt, eng_prompt, style, file_id, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (user_id, prompt, eng, style, sent.photo[-1].file_id, now_iso()),
+        )
+        with contextlib.suppress(Exception):
+            await loading.delete()
+        return True
+    except Exception as e:
+        log.exception("generate_and_send failed for %s", user_id)
+        if loading:
+            with contextlib.suppress(Exception):
+                await loading.edit_text(
+                    f"⚠️ <b>Ошибка генерации</b>\n<code>{html.escape(str(e))[:300]}</code>"
+                )
+        return False
+
+async def credit_referral(user_id: int, invoice_id: str):
+    row = await db.fetchone("SELECT referrer_id FROM users WHERE user_id=?", (user_id,))
+    if not row or not row["referrer_id"]:
+        return
+    ref = row["referrer_id"]
+    bonus = round(PRICE_USDT * REFERRAL_PERCENT / 100, 2)
+    await db.execute("UPDATE users SET balance = balance + ? WHERE user_id=?", (bonus, ref))
+    await db.execute(
+        "INSERT INTO referral_earnings (referrer_id, from_user_id, invoice_id, amount, created_at) "
+        "VALUES (?, ?, ?, ?, ?)",
+        (ref, user_id, invoice_id, bonus, now_iso()),
+    )
+    with contextlib.suppress(Exception):
+        await partner_bot.send_message(
+            ref,
+            f"💼 <b>AURA Partners · Бонус</b>\n"
+            f"━━━━━━━━━━━━━━━━━━\n\n"
+            f"🎉 Твой реферал оплатил генерацию\n\n"
+            f"💰 <b>+{bonus:.2f} USDT</b>\n"
+            f"📊 Ставка: {REFERRAL_PERCENT:g}%",
+        )
+
+async def process_paid_order(order_id: int):
+    row = await db.fetchone("SELECT * FROM orders WHERE id=?", (order_id,))
+    if not row or row["generated"] == 1:
+        return
+
+    res = await db.execute("UPDATE orders SET generated=1 WHERE id=? AND generated=0", (order_id,))
+    if res.rowcount != 1:
+        return
+
+    user_id, invoice_id, prompt, style = row["user_id"], row["invoice_id"], row["prompt"], row["style"] or "auto"
+
+    pay_res = await db.execute(
+        "INSERT OR IGNORE INTO payments (invoice_id, user_id, amount, created_at) VALUES (?, ?, ?, ?)",
+        (invoice_id, user_id, PRICE_USDT, now_iso()),
+    )
+    if pay_res.rowcount == 1:
+        await credit_referral(user_id, invoice_id)
+        await db.execute("UPDATE orders SET status='paid', paid_at=? WHERE id=?", (now_iso(), order_id))
+
+    ok = await generate_and_send(user_id, prompt, style)
+    if not ok:
+        await db.execute("UPDATE users SET free_gens = free_gens + 1 WHERE user_id=?", (user_id,))
+        await db.execute("UPDATE orders SET status='failed' WHERE id=?", (order_id,))
+        with contextlib.suppress(Exception):
+            await image_bot.send_message(
+                user_id,
+                "⚠️ <b>Оплата получена, но генерация сорвалась</b>\n\n"
+                "🎁 Возвращаю <b>+1 бесплатную генерацию</b>.\n"
+                "Просто отправь запрос ещё раз.",
+            )
+
+async def try_process_order(order_id: int) -> tuple[bool, str]:
+    res = await db.execute(
+        "UPDATE orders SET status='checking' WHERE id=? AND status='pending'", (order_id,)
+    )
+    if res.rowcount != 1:
+        row = await db.fetchone("SELECT status FROM orders WHERE id=?", (order_id,))
+        st = row["status"] if row else "unknown"
+        return st == "paid", st
+
+    row = await db.fetchone("SELECT invoice_id FROM orders WHERE id=?", (order_id,))
+    if not row:
+        return False, "not_found"
+
+    try:
+        paid = await check_payment(row["invoice_id"])
+    except Exception as e:
+        log.warning("check_payment failed for order %s: %s", order_id, e)
+        await db.execute("UPDATE orders SET status='pending' WHERE id=?", (order_id,))
+        raise
+
+    if not paid:
+        await db.execute("UPDATE orders SET status='pending' WHERE id=?", (order_id,))
+        return False, "not_paid"
+
+    await db.execute("UPDATE orders SET status='paid', paid_at=? WHERE id=?", (now_iso(), order_id))
+    await process_paid_order(order_id)
+    return True, "paid"
+
+# ═══════════════════════════════════════════════════════════
+#                    SUBMIT FLOW (единая точка)
+# ═══════════════════════════════════════════════════════════
+async def submit_prompt_flow(uid: int, prompt: str):
+    """Единая точка запуска генерации: free trial / admin / invoice."""
+    if not rate_limiter.allow(uid):
+        await image_bot.send_message(
+            uid, f"⏳ <b>Слишком часто</b>\nЛимит: {RATE_LIMIT_COUNT} / {RATE_LIMIT_WINDOW} сек."
+        )
+        return
+
+    row = await db.fetchone("SELECT free_gens, preferred_style FROM users WHERE user_id=?", (uid,))
+    if not row:
+        await ensure_user(uid, f"user_{uid}")
+        row = await db.fetchone("SELECT free_gens, preferred_style FROM users WHERE user_id=?", (uid,))
+
+    free = row["free_gens"] if row else 0
+    style = (row["preferred_style"] if row else "auto") or "auto"
+
+    if is_admin(uid):
+        await generate_and_send(uid, prompt, style)
+        return
+
+    if free > 0:
+        await db.execute("UPDATE users SET free_gens = free_gens - 1 WHERE user_id=?", (uid,))
+        await generate_and_send(uid, prompt, style)
+        return
+
+    # Invoice
+    status = await image_bot.send_message(uid, "⏳ <b>Создаю счёт...</b>")
+    try:
+        invoice = await create_invoice(PRICE_USDT, prompt)
+        invoice_id = str(invoice["id"])
+        pay_link = invoice["links"]["telegramBotLink"]
+        cur = await db.execute(
+            "INSERT INTO orders (user_id, invoice_id, prompt, style, status, created_at) "
+            "VALUES (?, ?, ?, ?, 'pending', ?)",
+            (uid, invoice_id, prompt, style, now_iso()),
+        )
+        order_id = cur.lastrowid
+    except Exception as e:
+        await status.edit_text(f"❌ <b>Ошибка счёта</b>\n<code>{html.escape(str(e))[:200]}</code>")
+        return
+
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=f"💎 Оплатить {price_str()} USDT", url=pay_link)],
+        [InlineKeyboardButton(text="🔄 Проверить оплату", callback_data=f"chk:{order_id}")],
     ])
+    await status.edit_text(
+        f"🖼 <b>Твой запрос</b>\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"<i>{html.escape(prompt[:150])}</i>\n\n"
+        f"🎨 Стиль: <b>{STYLES.get(style, ('Авто',))[0]}</b>\n"
+        f"💎 К оплате: <b>{price_str()} USDT</b>\n\n"
+        f"✅ <b>Я сам поймаю оплату</b> — картинка придёт сама.\n"
+        f"<i>Кнопку жать не обязательно.</i>",
+        reply_markup=kb,
+    )
+
+# ═══════════════════════════════════════════════════════════
+#                IMAGE BOT — UI
+# ═══════════════════════════════════════════════════════════
+def image_welcome_kb():
+    rows = []
+    for i, (label, _) in enumerate(EXAMPLES):
+        if i % 2 == 0:
+            continue
+        rows.append([
+            InlineKeyboardButton(text=EXAMPLES[i - 1][0], callback_data=f"ex:{i - 1}"),
+            InlineKeyboardButton(text=label, callback_data=f"ex:{i}"),
+        ])
+    if len(EXAMPLES) % 2 == 1:
+        rows.append([InlineKeyboardButton(text=EXAMPLES[-1][0], callback_data=f"ex:{len(EXAMPLES) - 1}")])
+    rows.append([
+        InlineKeyboardButton(text="🎨 Стиль", callback_data="pick_style"),
+        InlineKeyboardButton(text="🖼 Галерея", callback_data="show_history"),
+    ])
+    rows.append([
+        InlineKeyboardButton(text="✨ Как это работает", callback_data="how"),
+        InlineKeyboardButton(text="👥 Партнёрам", callback_data="partner"),
+    ])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+def build_welcome(uid: int, free: int, style: str) -> str:
+    style_label = STYLES.get(style, ("🤖 Авто", ""))[0]
+    badge = ""
+    if is_admin(uid):
+        badge = "\n\n👑 <b>У тебя безлимит (админ)</b>"
+    elif free > 0:
+        badge = f"\n\n🎁 <b>Бесплатных генераций: {free}</b>"
+
+    return (
+        "✨ <b>AURA AI</b>\n"
+        "<i>Искусство по одному слову</i>\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+        "🖌️ <b>Напиши кого или что нарисовать</b>\n"
+        "   <i>«доктор дум», «киберпанк-Токио», «дракон»...</i>\n\n"
+        f"💎 <b>{price_str()} USDT</b>  ·  ⚡ <b>~15 сек</b>  ·  🎨 <b>FLUX Pro</b>\n"
+        f"🎨 Текущий стиль: <b>{style_label}</b>"
+        f"{badge}\n\n"
+        "👇 <b>Попробуй готовое:</b>"
+    )
+
+async def send_welcome(chat_id: int, uid: int, username: str, referrer_id: Optional[int] = None):
+    await ensure_user(uid, username, referrer_id)
+    row = await db.fetchone("SELECT free_gens, preferred_style FROM users WHERE user_id=?", (uid,))
+    free = row["free_gens"] if row else 0
+    style = (row["preferred_style"] if row else "auto") or "auto"
+    await image_bot.send_message(
+        chat_id, build_welcome(uid, free, style), reply_markup=image_welcome_kb()
+    )
 
 @image_dp.message(CommandStart())
 async def image_start(message: Message):
@@ -291,47 +602,151 @@ async def image_start(message: Message):
             referrer_id = int(args[1].replace("ref_", ""))
         except ValueError:
             pass
-
-    uid = message.from_user.id
-    uname = message.from_user.username or f"user_{uid}"
-    save_user(uid, uname, referrer_id)
-
-    admin_note = "\n👑 <b>У тебя безлимит (админ).</b>" if is_admin(uid) else ""
-    await message.answer(
-        "╔══════════════════════╗\n"
-        "   <b>AURA AI • IMAGE ENGINE</b>\n"
-        "╚══════════════════════╝\n\n"
-        "Напиши одно слово или фразу — например:\n"
-        "<blockquote>доктор дум</blockquote>\n"
-        "Я сам распознаю персонажа, распишу детали и нарисую.\n\n"
-        f"💎 Стоимость: <b>{PRICE_USDT} USDT</b> (xRocket Pay)"
-        f"{admin_note}",
-        reply_markup=image_menu_kb()
+    if referrer_id == message.from_user.id:
+        referrer_id = None
+    await send_welcome(
+        message.chat.id, message.from_user.id,
+        message.from_user.username or f"user_{message.from_user.id}",
+        referrer_id,
     )
 
-@image_dp.callback_query(F.data == "how_it_works")
-async def image_how(callback: CallbackQuery):
+@image_dp.callback_query(F.data.startswith("ex:"))
+async def cb_example(callback: CallbackQuery):
+    idx = int(callback.data.split(":")[1])
+    if idx < 0 or idx >= len(EXAMPLES):
+        await callback.answer("Не найдено", show_alert=True)
+        return
+    _, prompt = EXAMPLES[idx]
+    await callback.answer("🎨 Запускаю...")
+    await submit_prompt_flow(callback.from_user.id, prompt)
+
+@image_dp.callback_query(F.data == "pick_style")
+async def cb_pick_style(callback: CallbackQuery):
+    kb = []
+    for key, (label, _) in STYLES.items():
+        kb.append([InlineKeyboardButton(text=label, callback_data=f"setstyle:{key}")])
+    kb.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="back_welcome")])
+    await callback.message.edit_text(
+        "🎨 <b>Выбери стиль по умолчанию</b>\n\n"
+        "<i>Он будет применяться ко всем твоим генерациям.</i>",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=kb),
+    )
     await callback.answer()
-    await callback.message.answer(
-        "🧠 <b>Как работает AURA:</b>\n"
-        "1. Ты пишешь короткий запрос.\n"
-        "2. Llama 3.3 распознаёт персонажа и составляет точное описание на английском.\n"
-        "3. FLUX рисует 8-шаговое изображение.\n"
-        "4. Оплата USDT через xRocket."
+
+@image_dp.callback_query(F.data.startswith("setstyle:"))
+async def cb_set_style(callback: CallbackQuery):
+    style = callback.data.split(":")[1]
+    if style not in STYLES:
+        await callback.answer("Неизвестный стиль", show_alert=True)
+        return
+    await db.execute("UPDATE users SET preferred_style=? WHERE user_id=?", (style, callback.from_user.id))
+    await callback.answer(f"✅ Стиль: {STYLES[style][0]}", show_alert=False)
+    await callback.message.edit_text(
+        f"✅ <b>Стиль установлен</b>\n\n{STYLES[style][0]}",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="⬅️ Назад", callback_data="back_welcome")]
+        ]),
     )
 
-@image_dp.callback_query(F.data == "go_partner_info")
-async def image_partner_info(callback: CallbackQuery):
+@image_dp.callback_query(F.data == "back_welcome")
+async def cb_back_welcome(callback: CallbackQuery):
+    row = await db.fetchone("SELECT free_gens, preferred_style FROM users WHERE user_id=?", (callback.from_user.id,))
+    free = row["free_gens"] if row else 0
+    style = (row["preferred_style"] if row else "auto") or "auto"
+    await callback.message.edit_text(
+        build_welcome(callback.from_user.id, free, style),
+        reply_markup=image_welcome_kb(),
+    )
     await callback.answer()
+
+@image_dp.callback_query(F.data == "show_history")
+async def cb_history(callback: CallbackQuery):
+    rows = await db.fetchall(
+        "SELECT id, prompt, style FROM image_history WHERE user_id=? ORDER BY id DESC LIMIT 10",
+        (callback.from_user.id,),
+    )
+    if not rows:
+        await callback.answer("📭 История пуста", show_alert=True)
+        return
+    kb = []
+    for r in rows:
+        emoji = STYLES.get(r["style"] or "auto", ("✨",))[0].split()[0]
+        label = f"{emoji} {r['prompt'][:28]}"
+        kb.append([InlineKeyboardButton(text=label, callback_data=f"hist:{r['id']}")])
+    kb.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="back_welcome")])
+    await callback.message.edit_text(
+        "🖼 <b>Твоя галерея</b>\n\n<i>Тапни — пришлю картинку снова.</i>",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=kb),
+    )
+    await callback.answer()
+
+@image_dp.callback_query(F.data.startswith("hist:"))
+async def cb_hist_send(callback: CallbackQuery):
+    hist_id = int(callback.data.split(":")[1])
+    row = await db.fetchone(
+        "SELECT file_id, prompt, style, eng_prompt FROM image_history WHERE id=? AND user_id=?",
+        (hist_id, callback.from_user.id),
+    )
+    if not row or not row["file_id"]:
+        await callback.answer("Не найдено", show_alert=True)
+        return
+    await callback.message.answer_photo(
+        row["file_id"],
+        caption=build_caption(row["prompt"], row["eng_prompt"] or "", row["style"] or "auto"),
+    )
+    await callback.answer()
+
+@image_dp.callback_query(F.data == "how")
+async def cb_how(callback: CallbackQuery):
+    await callback.message.edit_text(
+        "✨ <b>Как работает AURA AI</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+        "1️⃣ Ты пишешь пару слов\n"
+        "2️⃣ <b>Llama 3.3</b> распознаёт персонажа и составляет точный промпт\n"
+        "3️⃣ <b>FLUX</b> рисует изображение за ~15 секунд\n"
+        "4️⃣ Оплата в <b>USDT</b> через xRocket\n\n"
+        "🎁 <b>Первая генерация — бесплатно</b>\n"
+        "✅ Оплату ловлю автоматически — ничего нажимать не надо",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="⬅️ Назад", callback_data="back_welcome")]
+        ]),
+    )
+    await callback.answer()
+
+@image_dp.callback_query(F.data == "partner")
+async def cb_partner(callback: CallbackQuery):
     me = await partner_bot.get_me()
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="💼 Открыть кабинет партнёра", url=f"https://t.me/{me.username}")]
-    ])
-    await callback.message.answer(
-        f"👥 Получай <b>{REFERRAL_PERCENT}%</b> с каждого платежа приглашённых.\n"
-        "Открой партнёрский бот и забери свою реф-ссылку:",
-        reply_markup=kb
+    await callback.message.edit_text(
+        "💼 <b>AURA Partners</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+        f"💰 <b>{REFERRAL_PERCENT:g}%</b> с каждого платежа\n"
+        "👥 Приглашай друзей по реф-ссылке\n"
+        "💳 Выводи на xRocket или USDT-кошелёк\n\n"
+        "👇 Открой кабинет и получи ссылку:",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(
+                text="💼 Открыть кабинет",
+                url=f"https://t.me/{me.username}",
+            )],
+            [InlineKeyboardButton(text="⬅️ Назад", callback_data="back_welcome")],
+        ]),
     )
+    await callback.answer()
+
+@image_dp.callback_query(F.data.startswith("chk:"))
+async def cb_check_payment(callback: CallbackQuery):
+    order_id = int(callback.data.split(":")[1])
+    await callback.answer("Проверяю...")
+    try:
+        paid, _ = await try_process_order(order_id)
+    except Exception as e:
+        await callback.message.answer(f"❌ <code>{html.escape(str(e))[:200]}</code>")
+        return
+    if paid:
+        with contextlib.suppress(Exception):
+            await callback.message.edit_text("✅ <b>Оплата получена</b> — картинка летит в чат 🎨")
+    else:
+        await callback.message.answer("⏳ <b>Оплата ещё не поступила</b>\n<i>Я сам пришлю картинку, как только она придёт.</i>")
 
 @image_dp.message(F.text & ~F.text.startswith("/"))
 async def image_prompt(message: Message):
@@ -340,381 +755,550 @@ async def image_prompt(message: Message):
     if len(prompt) < 2:
         await message.answer("⚠️ Напиши хотя бы 2 символа.")
         return
+    await ensure_user(uid, message.from_user.username or f"user_{uid}")
+    await submit_prompt_flow(uid, prompt)
 
-    if is_admin(uid):
-        loading = await message.answer("👑 <b>AURA (админ):</b> генерирую...")
-        try:
-            img_bytes, eng = await generate_image_bytes(prompt)
-            photo = BufferedInputFile(img_bytes, filename="aura.png")
-            await message.answer_photo(photo=photo, caption=build_caption(prompt, eng))
-            await loading.delete()
-        except Exception as e:
-            await loading.edit_text(f"⚠️ Ошибка: <code>{html.escape(str(e))}</code>")
-        return
-
-    status_msg = await message.answer("⏳ AURA создаёт счёт...")
-    try:
-        invoice = await create_xrocket_invoice(PRICE_USDT, prompt)
-        invoice_id = str(invoice["id"])
-        pay_link = invoice["links"]["telegramBotLink"]
-        cursor.execute(
-            "REPLACE INTO orders (user_id, invoice_id, prompt, status) VALUES (?, ?, ?, 'pending')",
-            (uid, invoice_id, prompt)
-        )
-        conn.commit()
-    except Exception as e:
-        await status_msg.edit_text(f"❌ Ошибка счёта: <code>{html.escape(str(e))}</code>")
-        return
-
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=f"💎 Оплатить {PRICE_USDT} USDT", url=pay_link)],
-        [InlineKeyboardButton(text="🔄 Проверить оплату", callback_data="check_payment")]
-    ])
-    await status_msg.edit_text(
-        f"🖼 <b>Запрос:</b> <i>{html.escape(prompt[:150])}</i>\n\n"
-        f"💎 <b>К оплате:</b> {PRICE_USDT} USDT\n"
-        f"🧾 <b>Счёт:</b> <code>{invoice_id}</code>",
-        reply_markup=kb
-    )
-
-@image_dp.callback_query(F.data == "check_payment")
-async def image_check_payment(callback: CallbackQuery):
-    uid = callback.from_user.id
-    cursor.execute("SELECT invoice_id, prompt, status FROM orders WHERE user_id = ?", (uid,))
-    row = cursor.fetchone()
-    if not row:
-        await callback.answer("Счёт не найден. Отправь запрос заново.", show_alert=True)
-        return
-
-    invoice_id, prompt, status = row
-    if status == "paid":
-        await callback.answer("Счёт уже оплачен.", show_alert=True)
-        return
-
-    await callback.answer("Проверяю...")
-    try:
-        paid = await check_xrocket_payment(invoice_id)
-    except Exception as e:
-        await callback.message.answer(f"❌ Ошибка проверки: <code>{html.escape(str(e))}</code>")
-        return
-
-    if not paid:
-        await callback.message.answer("⏳ Оплата ещё не поступила. Подожди 10–30 сек и нажми снова.")
-        return
-
-    cursor.execute("UPDATE orders SET status = 'paid' WHERE user_id = ?", (uid,))
-    conn.commit()
-
-    # Начисляем реферальный бонус
-    referrer_id = get_referrer(uid)
-    if referrer_id:
-        bonus = round(PRICE_USDT * REFERRAL_PERCENT / 100, 2)
-        add_balance(referrer_id, bonus)
-        ref_user = get_user(referrer_id)
-        new_bal = ref_user[3] if ref_user else bonus
-        try:
-            await partner_bot.send_message(
-                referrer_id,
-                "💼 <b>AURA Partners • Бонус</b>\n\n"
-                f"Твой реферал оплатил генерацию.\n"
-                f"💰 Начислено: <b>+{bonus:.2f} USDT</b>\n"
-                f"📊 Баланс: <b>{new_bal:.2f} USDT</b>\n\n"
-                "Открой кабинет, чтобы вывести в очередь."
-            )
-        except Exception:
-            pass
-
-    loading = await callback.message.answer("✅ Оплата получена! AURA рисует...")
-    try:
-        img_bytes, eng = await generate_image_bytes(prompt)
-        photo = BufferedInputFile(img_bytes, filename="aura.png")
-        await callback.message.answer_photo(photo=photo, caption=build_caption(prompt, eng))
-        await loading.delete()
-    except Exception as e:
-        await loading.edit_text(
-            f"⚠️ Оплата прошла, но генерация не удалась: <code>{html.escape(str(e))}</code>\n"
-            "Нажми «Проверить оплату» ещё раз."
-        )
-
-# ============================================================
-#              БОТ №2 — ПАРТНЁРСКИЙ КАБИНЕТ + АДМИНКА
-# ============================================================
+# ═══════════════════════════════════════════════════════════
+#                PARTNER BOT — UI
+# ═══════════════════════════════════════════════════════════
 def partner_menu_kb(uid: int):
     kb = [
-        [InlineKeyboardButton(text="🔗 Моя реф-ссылка", callback_data="p_ref_link")],
-        [InlineKeyboardButton(text="📊 Статистика и баланс", callback_data="p_stats")],
-        [InlineKeyboardButton(text="⚙️ Реквизиты выплат", callback_data="p_details")],
-        [InlineKeyboardButton(text="💸 Вывести в очередь", callback_data="p_withdraw")],
+        [InlineKeyboardButton(text="🔗 Моя ссылка", callback_data="p_ref"),
+         InlineKeyboardButton(text="📊 Статистика", callback_data="p_stats")],
+        [InlineKeyboardButton(text="👥 Рефералы", callback_data="p_refs"),
+         InlineKeyboardButton(text="⚙️ Реквизиты", callback_data="p_details")],
+        [InlineKeyboardButton(text="💸 Вывести", callback_data="p_withdraw")],
     ]
     if is_admin(uid):
-        kb.append([InlineKeyboardButton(text="🛡 Админ-центр: очередь выплат", callback_data="a_queue")])
+        kb.append([InlineKeyboardButton(text="🛡 Админ-панель", callback_data="a_menu")])
     return InlineKeyboardMarkup(inline_keyboard=kb)
+
+def build_partner_welcome(uid: int) -> str:
+    admin_note = ""
+    if is_admin(uid):
+        admin_note = "\n\n🛡 <i>Тебе доступна админ-панель</i>"
+    return (
+        "💼 <b>AURA Partners</b>\n"
+        "<i>Зарабатывай, приглашая друзей</i>\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+        f"💰 <b>{REFERRAL_PERCENT:g}%</b> с каждого платежа\n"
+        f"👥 Приглашай по реф-ссылке\n"
+        f"💳 Вывод на xRocket / USDT-кошелёк\n"
+        f"📈 Минимум к выводу: <b>{MIN_WITHDRAW:g} USDT</b>"
+        f"{admin_note}\n\n"
+        "👇 <b>Выбери раздел:</b>"
+    )
 
 @partner_dp.message(CommandStart())
 async def partner_start(message: Message):
     uid = message.from_user.id
-    uname = message.from_user.username or f"user_{uid}"
-    save_user(uid, uname)
+    await ensure_user(uid, message.from_user.username or f"user_{uid}")
+    await message.answer(build_partner_welcome(uid), reply_markup=partner_menu_kb(uid))
 
-    admin_note = "\n\n🛡 <b>Тебе доступен Админ-центр выплат.</b>" if is_admin(uid) else ""
-    await message.answer(
-        "╔══════════════════════╗\n"
-        "  <b>AURA Partners • CABINET</b>\n"
-        "╚══════════════════════╝\n\n"
-        "Здесь ты получаешь <b>20% (1 USDT)</b> с каждой оплаты приглашённых.\n"
-        "Выбери раздел ниже:"
-        f"{admin_note}",
-        reply_markup=partner_menu_kb(uid)
-    )
-
-@partner_dp.callback_query(F.data == "p_ref_link")
-async def partner_ref_link(callback: CallbackQuery):
-    uid = callback.from_user.id
+@partner_dp.callback_query(F.data == "p_ref")
+async def p_ref(callback: CallbackQuery):
     me = await image_bot.get_me()
-    ref_link = f"https://t.me/{me.username}?start=ref_{uid}"
+    link = f"https://t.me/{me.username}?start=ref_{callback.from_user.id}"
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(
-            text="📤 Поделиться ссылкой",
-            url=f"https://t.me/share/url?url={ref_link}&text=Сделай картинку в AURA AI!"
+            text="📤 Поделиться",
+            url=f"https://t.me/share/url?url={link}&text=Сделай картинку в AURA AI!",
         )],
-        [InlineKeyboardButton(text="⬅️ В меню", callback_data="p_menu")]
+        [InlineKeyboardButton(text="⬅️ Назад", callback_data="p_menu")],
     ])
     await callback.message.edit_text(
-        "🔗 <b>Твоя партнёрская ссылка:</b>\n\n"
-        f"<code>{ref_link}</code>\n\n"
-        "Каждый, кто зайдёт по ней в бот-генератор и оплатит картинку, "
-        f"принесёт тебе <b>{REFERRAL_PERCENT}%</b>.",
-        reply_markup=kb
+        "🔗 <b>Твоя партнёрская ссылка</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+        f"<code>{link}</code>\n\n"
+        f"Каждый, кто зайдёт по ней и оплатит картинку, принесёт тебе <b>{REFERRAL_PERCENT:g}%</b>.",
+        reply_markup=kb,
     )
     await callback.answer()
 
 @partner_dp.callback_query(F.data == "p_stats")
-async def partner_stats(callback: CallbackQuery):
+async def p_stats(callback: CallbackQuery):
     uid = callback.from_user.id
-    user = get_user(uid)
-    balance = user[3] if user else 0.0
-    ref_count = get_referral_count(uid)
-    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ В меню", callback_data="p_menu")]])
+    user = await db.fetchone("SELECT balance FROM users WHERE user_id=?", (uid,))
+    balance = user["balance"] if user else 0.0
+    ref_count = (await db.fetchone(
+        "SELECT COUNT(*) AS c FROM users WHERE referrer_id=?", (uid,)
+    ))["c"]
+    earned = (await db.fetchone(
+        "SELECT COALESCE(SUM(amount), 0) AS s FROM referral_earnings WHERE referrer_id=?", (uid,)
+    ))["s"]
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="p_menu")]])
     await callback.message.edit_text(
-        "📊 <b>Статистика партнёра</b>\n\n"
-        f"👥 Приглашено: <b>{ref_count}</b>\n"
+        "📊 <b>Статистика</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+        f"👥 Рефералов: <b>{ref_count}</b>\n"
+        f"💵 Всего заработано: <b>{earned:.2f} USDT</b>\n"
         f"💰 Доступно к выводу: <b>{balance:.2f} USDT</b>\n"
-        f"📈 Ставка: <b>{REFERRAL_PERCENT}%</b> с платежа",
-        reply_markup=kb
+        f"📈 Ставка: <b>{REFERRAL_PERCENT:g}%</b>",
+        reply_markup=kb,
     )
     await callback.answer()
 
+@partner_dp.callback_query(F.data == "p_refs")
+async def p_refs(callback: CallbackQuery):
+    rows = await db.fetchall(
+        "SELECT user_id, username, created_at FROM users "
+        "WHERE referrer_id=? ORDER BY user_id DESC LIMIT 20",
+        (callback.from_user.id,),
+    )
+    if not rows:
+        text = "👥 <b>У тебя пока нет рефералов</b>\n\n<i>Поделись ссылкой, чтобы начать зарабатывать.</i>"
+    else:
+        text = "👥 <b>Твои рефералы</b>\n━━━━━━━━━━━━━━━━━━\n\n"
+        for r in rows:
+            uname = html.escape(r["username"] or f"user_{r['user_id']}")
+            text += f"• @{uname} · <code>{r['user_id']}</code> · {r['created_at'][:10]}\n"
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="p_menu")]])
+    await callback.message.edit_text(text, reply_markup=kb)
+    await callback.answer()
+
 @partner_dp.callback_query(F.data == "p_details")
-async def partner_details(callback: CallbackQuery):
-    uid = callback.from_user.id
-    user = get_user(uid)
-    xr = (user[4] if user and user[4] else "не указан")
-    wa = (user[5] if user and user[5] else "не указан")
+async def p_details(callback: CallbackQuery):
+    user = await db.fetchone(
+        "SELECT xrocket_username, wallet_address FROM users WHERE user_id=?",
+        (callback.from_user.id,),
+    )
+    xr = user["xrocket_username"] if user and user["xrocket_username"] else "не указан"
+    wa = user["wallet_address"] if user and user["wallet_address"] else "не указан"
     kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="✏️ Изменить xRocket username", callback_data="p_set_xr")],
+        [InlineKeyboardButton(text="✏️ Изменить xRocket", callback_data="p_set_xr")],
         [InlineKeyboardButton(text="✏️ Изменить кошелёк", callback_data="p_set_wallet")],
-        [InlineKeyboardButton(text="⬅️ В меню", callback_data="p_menu")]
+        [InlineKeyboardButton(text="⬅️ Назад", callback_data="p_menu")],
     ])
     await callback.message.edit_text(
-        "⚙️ <b>Реквизиты для выплат</b>\n\n"
-        f"💎 xRocket username: <code>{html.escape(xr)}</code>\n"
-        f"🔗 Крипто-кошелёк: <code>{html.escape(wa)}</code>\n\n"
-        "Для автовыплаты через xRocket укажи свой <b>username без @</b>.",
-        reply_markup=kb
+        "⚙️ <b>Реквизиты для выплат</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+        f"💎 xRocket: <code>{html.escape(xr)}</code>\n"
+        f"🔗 Кошелёк: <code>{html.escape(wa)}</code>\n\n"
+        "<i>Для автовыплаты через xRocket укажи username без @.</i>",
+        reply_markup=kb,
     )
     await callback.answer()
 
 @partner_dp.callback_query(F.data == "p_set_xr")
-async def partner_set_xr(callback: CallbackQuery):
-    user_states[callback.from_user.id] = "await_xr"
-    await callback.message.answer("Напиши свой <b>xRocket username</b> (без @):")
+async def p_set_xr(callback: CallbackQuery):
+    states.set(callback.from_user.id, "await_xr")
+    await callback.message.answer("💎 <b>Напиши свой xRocket username</b> (без @):")
     await callback.answer()
 
 @partner_dp.callback_query(F.data == "p_set_wallet")
-async def partner_set_wallet(callback: CallbackQuery):
-    user_states[callback.from_user.id] = "await_wallet"
-    await callback.message.answer("Напиши адрес кошелька (например, USDT TRC-20):")
+async def p_set_wallet(callback: CallbackQuery):
+    states.set(callback.from_user.id, "await_wallet")
+    await callback.message.answer("🔗 <b>Напиши адрес кошелька</b> (например, USDT TRC-20):")
     await callback.answer()
 
 @partner_dp.callback_query(F.data == "p_withdraw")
-async def partner_withdraw(callback: CallbackQuery):
+async def p_withdraw(callback: CallbackQuery):
     uid = callback.from_user.id
-    user = get_user(uid)
+    user = await db.fetchone(
+        "SELECT balance, xrocket_username, wallet_address FROM users WHERE user_id=?", (uid,)
+    )
     if not user:
-        await callback.answer("Сначала нажми /start", show_alert=True)
+        await callback.answer("Сначала /start", show_alert=True)
         return
-
-    balance = user[3]
-    xr = user[4]
-    wa = user[5]
-
+    balance, xr, wa = user["balance"], user["xrocket_username"], user["wallet_address"]
     if balance < MIN_WITHDRAW:
-        await callback.answer(f"Минимум для вывода: {MIN_WITHDRAW:.2f} USDT", show_alert=True)
+        await callback.answer(f"Минимум к выводу: {MIN_WITHDRAW:g} USDT", show_alert=True)
         return
     if not xr and not wa:
-        await callback.answer("Сначала укажи xRocket username в «Реквизиты».", show_alert=True)
+        await callback.answer("Сначала укажи реквизиты в «⚙️ Реквизиты»", show_alert=True)
         return
 
-    add_payout_request(uid, balance, xr or "", wa or "")
-    deduct_balance(uid, balance)
-    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ В меню", callback_data="p_menu")]])
+    res = await db.execute(
+        "UPDATE users SET balance = balance - ? WHERE user_id=? AND balance >= ?",
+        (balance, uid, balance),
+    )
+    if res.rowcount != 1:
+        await callback.answer("Баланс изменился. Попробуй снова.", show_alert=True)
+        return
+    await db.execute(
+        "INSERT INTO payouts (user_id, amount, xrocket_username, wallet_address, created_at) "
+        "VALUES (?, ?, ?, ?, ?)",
+        (uid, balance, xr or "", wa or "", now_iso()),
+    )
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="p_menu")]])
     await callback.message.edit_text(
-        "✅ <b>Заявка создана и поставлена в очередь!</b>\n\n"
+        "✅ <b>Заявка на вывод создана</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
         f"💸 Сумма: <b>{balance:.2f} USDT</b>\n"
         f"💎 xRocket: <code>{html.escape(xr or '—')}</code>\n"
         f"🔗 Кошелёк: <code>{html.escape(wa or '—')}</code>\n\n"
-        "Админ обработает выплату в ближайшее время.",
-        reply_markup=kb
+        "<i>Админ обработает в ближайшее время.</i>",
+        reply_markup=kb,
+    )
+    await callback.answer("✅")
+
+@partner_dp.callback_query(F.data == "p_menu")
+async def p_menu(callback: CallbackQuery):
+    await callback.message.edit_text(
+        build_partner_welcome(callback.from_user.id),
+        reply_markup=partner_menu_kb(callback.from_user.id),
     )
     await callback.answer()
 
-@partner_dp.callback_query(F.data == "p_menu")
-async def partner_menu(callback: CallbackQuery):
-    await callback.message.edit_text("Выбери раздел:", reply_markup=partner_menu_kb(callback.from_user.id))
+# ═══════════════════════════════════════════════════════════
+#                ADMIN PANEL (всё кнопками)
+# ═══════════════════════════════════════════════════════════
+def admin_menu_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📊 Статистика", callback_data="a_stats")],
+        [InlineKeyboardButton(text="💸 Очередь выплат", callback_data="a_queue")],
+        [InlineKeyboardButton(text="📢 Рассылка", callback_data="a_broadcast")],
+        [InlineKeyboardButton(text="🎁 Выдать бесплатные", callback_data="a_grant")],
+        [InlineKeyboardButton(text="💰 Изменить баланс", callback_data="a_balance")],
+        [InlineKeyboardButton(text="⬅️ Назад", callback_data="p_menu")],
+    ])
+
+@partner_dp.callback_query(F.data == "a_menu")
+async def a_menu(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔", show_alert=True)
+        return
+    await callback.message.edit_text(
+        "🛡 <b>Админ-панель</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+        "Выбери действие:",
+        reply_markup=admin_menu_kb(),
+    )
     await callback.answer()
 
-# --- АДМИН-ЦЕНТР ВЫПЛАТ В БОТЕ №2 ---
-@partner_dp.callback_query(F.data == "a_queue")
-async def admin_queue(callback: CallbackQuery):
+@partner_dp.callback_query(F.data == "a_stats")
+async def a_stats(callback: CallbackQuery):
     if not is_admin(callback.from_user.id):
-        await callback.answer("⛔ Нет доступа", show_alert=True)
+        await callback.answer("⛔", show_alert=True)
         return
+    users = (await db.fetchone("SELECT COUNT(*) AS c FROM users"))["c"]
+    orders = (await db.fetchone("SELECT COUNT(*) AS c FROM orders"))["c"]
+    paid = (await db.fetchone("SELECT COUNT(*) AS c FROM payments"))["c"]
+    revenue = (await db.fetchone("SELECT COALESCE(SUM(amount),0) AS s FROM payments"))["s"]
+    pending = (await db.fetchone("SELECT COALESCE(SUM(amount),0) AS s FROM payouts WHERE status='pending'"))["s"]
+    await callback.message.edit_text(
+        "📊 <b>Статистика</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+        f"👤 Юзеров: <b>{users}</b>\n"
+        f"🧾 Заказов: <b>{orders}</b>\n"
+        f"💳 Оплачено: <b>{paid}</b>\n"
+        f"💰 Выручка: <b>{revenue:.2f} USDT</b>\n"
+        f"💸 К выводу: <b>{pending:.2f} USDT</b>",
+        reply_markup=admin_menu_kb(),
+    )
+    await callback.answer()
 
-    payouts = get_pending_payouts()
+@partner_dp.callback_query(F.data == "a_queue")
+async def a_queue(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔", show_alert=True)
+        return
+    payouts = await db.fetchall(
+        "SELECT id, user_id, amount, xrocket_username, wallet_address "
+        "FROM payouts WHERE status='pending' ORDER BY id"
+    )
     if not payouts:
-        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ В меню", callback_data="p_menu")]])
-        await callback.message.edit_text("📋 Очередь выплат пуста.", reply_markup=kb)
+        await callback.message.edit_text(
+            "📋 <b>Очередь выплат пуста</b>",
+            reply_markup=admin_menu_kb(),
+        )
         await callback.answer()
         return
 
-    text = "🛡 <b>АДМИН-ЦЕНТР • Очередь выплат</b>\n\n"
+    text = "💸 <b>Очередь выплат</b>\n━━━━━━━━━━━━━━━━━━\n\n"
     kb = []
-    for pid, uid, amount, xr, wa in payouts:
-        u = get_user(uid)
-        uname = u[1] if u else str(uid)
-        target = xr or wa or "нет реквизитов"
+    for p in payouts:
+        u = await db.fetchone("SELECT username FROM users WHERE user_id=?", (p["user_id"],))
+        uname = u["username"] if u else str(p["user_id"])
+        target = p["xrocket_username"] or p["wallet_address"] or "—"
         text += (
-            f"🔹 <b>#{pid}</b> — <b>{amount:.2f} USDT</b>\n"
-            f"   👤 @{html.escape(uname)} (<code>{uid}</code>)\n"
+            f"🔹 <b>#{p['id']}</b> · <b>{p['amount']:.2f} USDT</b>\n"
+            f"   👤 @{html.escape(uname)} · <code>{p['user_id']}</code>\n"
             f"   💎 <code>{html.escape(target)}</code>\n\n"
         )
         kb.append([InlineKeyboardButton(
-            text=f"✅ Выплатить #{pid} ({amount:.2f} USDT)",
-            callback_data=f"a_pay_{pid}"
+            text=f"✅ Выплатить #{p['id']} ({p['amount']:.2f})",
+            callback_data=f"a_pay:{p['id']}",
         )])
-
-    kb.append([InlineKeyboardButton(text="⬅️ В меню", callback_data="p_menu")])
+    kb.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="a_menu")])
     await callback.message.edit_text(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=kb))
     await callback.answer()
 
-@partner_dp.callback_query(F.data.startswith("a_pay_"))
-async def admin_pay(callback: CallbackQuery):
+@partner_dp.callback_query(F.data.startswith("a_pay:"))
+async def a_pay(callback: CallbackQuery):
     if not is_admin(callback.from_user.id):
-        await callback.answer("⛔ Нет доступа", show_alert=True)
+        await callback.answer("⛔", show_alert=True)
         return
-
-    payout_id = int(callback.data.replace("a_pay_", ""))
-    cursor.execute(
-        "SELECT user_id, amount, xrocket_username, wallet_address "
-        "FROM payout_queue WHERE id = ? AND status = 'pending'", (payout_id,)
+    payout_id = int(callback.data.split(":")[1])
+    res = await db.execute(
+        "UPDATE payouts SET status='processing' WHERE id=? AND status='pending'", (payout_id,)
     )
-    row = cursor.fetchone()
-    if not row:
-        await callback.answer("Заявка не найдена или уже обработана.", show_alert=True)
+    if res.rowcount != 1:
+        await callback.answer("Уже обработано", show_alert=True)
         return
+    row = await db.fetchone(
+        "SELECT user_id, amount, xrocket_username, wallet_address FROM payouts WHERE id=?",
+        (payout_id,),
+    )
+    if not row:
+        await callback.answer("Не найдено", show_alert=True)
+        return
+    uid, amount = row["user_id"], row["amount"]
+    xr, wa = row["xrocket_username"], row["wallet_address"]
+    target = xr.lstrip("@") if xr else wa
+    target_type = "telegram_username" if xr else "crypto_address"
 
-    uid, amount, xr, wa = row
     try:
-        if xr:
-            target = xr.lstrip("@")
-            target_type = "telegram_username"
-        elif wa:
-            target = wa
-            target_type = "crypto_address"
-        else:
-            raise Exception("У пользователя нет реквизитов")
-
+        if not target:
+            raise RuntimeError("Нет реквизитов")
         result = await rocket_payout(
-            target=target,
-            target_type=target_type,
-            asset="USDT",
-            amount=amount,
-            client_payout_id=f"aura_ref_{payout_id}_{uid}"
+            target=target, target_type=target_type, amount=amount,
+            client_payout_id=f"aura_{payout_id}_{uid}",
         )
-        mark_payout_done(payout_id, "done")
-
+        await db.execute(
+            "UPDATE payouts SET status='done', processed_at=? WHERE id=?",
+            (now_iso(), payout_id),
+        )
         await callback.message.edit_text(
-            f"✅ <b>Выплата #{payout_id} выполнена!</b>\n\n"
-            f"💸 Сумма: <b>{amount:.2f} USDT</b>\n"
-            f"🎯 Получатель: <code>{html.escape(target)}</code>\n"
-            f"📡 Ответ API: <code>{html.escape(str(result)[:200])}</code>"
+            f"✅ <b>Выплата #{payout_id} выполнена</b>\n"
+            f"━━━━━━━━━━━━━━━━━━\n\n"
+            f"💸 <b>{amount:.2f} USDT</b>\n"
+            f"🎯 <code>{html.escape(target)}</code>\n"
+            f"📡 <code>{html.escape(str(result)[:180])}</code>",
+            reply_markup=admin_menu_kb(),
         )
         await callback.answer("Выплачено!")
-        try:
+        with contextlib.suppress(Exception):
             await partner_bot.send_message(
                 uid,
-                f"💸 <b>Выплата выполнена!</b>\n\n"
-                f"Сумма: <b>{amount:.2f} USDT</b>\n"
-                f"Реквизиты: <code>{html.escape(target)}</code>"
+                f"💸 <b>Выплата выполнена</b>\n\n"
+                f"<b>{amount:.2f} USDT</b> → <code>{html.escape(target)}</code>",
             )
-        except Exception:
-            pass
     except Exception as e:
+        await db.execute(
+            "UPDATE payouts SET status='pending', error=? WHERE id=?",
+            (str(e)[:200], payout_id),
+        )
         await callback.message.edit_text(
-            f"❌ <b>Ошибка выплаты #{payout_id}</b>\n\n"
-            f"<code>{html.escape(str(e))}</code>"
+            f"❌ <b>Ошибка выплаты #{payout_id}</b>\n<code>{html.escape(str(e))[:300]}</code>",
+            reply_markup=admin_menu_kb(),
         )
         await callback.answer("Ошибка!", show_alert=True)
 
-# --- ОБРАБОТКА ВВОДА В БОТЕ №2 (РЕКВИЗИТЫ) ---
+@partner_dp.callback_query(F.data == "a_broadcast")
+async def a_broadcast(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔", show_alert=True)
+        return
+    states.set(callback.from_user.id, "admin_broadcast")
+    await callback.message.answer(
+        "📢 <b>Рассылка</b>\n\n"
+        "<i>Отправь текст следующим сообщением. Поддерживается HTML-разметка.</i>"
+    )
+    await callback.answer()
+
+@partner_dp.callback_query(F.data == "a_grant")
+async def a_grant(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔", show_alert=True)
+        return
+    states.set(callback.from_user.id, "admin_grant")
+    await callback.message.answer(
+        "🎁 <b>Выдать бесплатные генерации</b>\n\n"
+        "Отправь: <code>user_id количество</code>\n"
+        "Пример: <code>123456789 5</code>"
+    )
+    await callback.answer()
+
+@partner_dp.callback_query(F.data == "a_balance")
+async def a_balance(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔", show_alert=True)
+        return
+    states.set(callback.from_user.id, "admin_balance")
+    await callback.message.answer(
+        "💰 <b>Изменить баланс</b>\n\n"
+        "Отправь: <code>user_id сумма</code>\n"
+        "Пример: <code>123456789 10.5</code>\n"
+        "<i>Сумма может быть отрицательной</i>"
+    )
+    await callback.answer()
+
+# ═══════════════════════════════════════════════════════════
+#                PARTNER — TEXT STATE HANDLER
+# ═══════════════════════════════════════════════════════════
 @partner_dp.message(F.text & ~F.text.startswith("/"))
 async def partner_text(message: Message):
     uid = message.from_user.id
-    state = user_states.get(uid)
+    state = states.get(uid)
     text = message.text.strip()
 
     if state == "await_xr":
-        set_payout_details(uid, xrocket_username=text.lstrip("@"))
-        user_states.pop(uid, None)
+        val = text.lstrip("@")
+        await db.execute("UPDATE users SET xrocket_username=? WHERE user_id=?", (val, uid))
+        states.pop(uid)
         await message.answer(
-            f"✅ xRocket username сохранён: <code>{html.escape(text.lstrip('@'))}</code>",
-            reply_markup=partner_menu_kb(uid)
+            f"✅ <b>xRocket username сохранён</b>\n<code>{html.escape(val)}</code>",
+            reply_markup=partner_menu_kb(uid),
         )
         return
 
     if state == "await_wallet":
-        set_payout_details(uid, wallet_address=text)
-        user_states.pop(uid, None)
+        await db.execute("UPDATE users SET wallet_address=? WHERE user_id=?", (text, uid))
+        states.pop(uid)
         await message.answer(
-            f"✅ Кошелёк сохранён: <code>{html.escape(text)}</code>",
-            reply_markup=partner_menu_kb(uid)
+            f"✅ <b>Кошелёк сохранён</b>\n<code>{html.escape(text)}</code>",
+            reply_markup=partner_menu_kb(uid),
         )
         return
 
-    await message.answer(
-        "Используй меню кабинета 👇",
-        reply_markup=partner_menu_kb(uid)
-    )
+    if state == "admin_broadcast":
+        if not is_admin(uid):
+            states.pop(uid)
+            return
+        states.pop(uid)
+        users = await db.fetchall("SELECT user_id FROM users")
+        sent = failed = 0
+        status = await message.answer(f"📢 Отправляю... 0/{len(users)}")
+        for i, row in enumerate(users, 1):
+            try:
+                await image_bot.send_message(row["user_id"], text)
+                sent += 1
+            except Exception:
+                failed += 1
+            if i % 20 == 0:
+                with contextlib.suppress(Exception):
+                    await status.edit_text(f"📢 Отправляю... {i}/{len(users)}")
+            await asyncio.sleep(0.05)
+        with contextlib.suppress(Exception):
+            await status.edit_text(
+                f"✅ <b>Рассылка завершена</b>\n\n"
+                f"📤 Отправлено: <b>{sent}</b>\n"
+                f"❌ Ошибок: <b>{failed}</b>"
+            )
+        return
 
-# --- ВЕБ-СЕРВЕР ДЛЯ RENDER ---
+    if state == "admin_grant":
+        if not is_admin(uid):
+            states.pop(uid)
+            return
+        parts = text.split()
+        if len(parts) != 2:
+            await message.answer("❌ Формат: <code>user_id количество</code>")
+            return
+        try:
+            target_uid, cnt = int(parts[0]), int(parts[1])
+        except ValueError:
+            await message.answer("❌ Неверные числа")
+            return
+        res = await db.execute(
+            "UPDATE users SET free_gens = free_gens + ? WHERE user_id=?", (cnt, target_uid)
+        )
+        states.pop(uid)
+        if res.rowcount != 1:
+            await message.answer(f"❌ Пользователь <code>{target_uid}</code> не найден")
+            return
+        await message.answer(
+            f"✅ <b>Готово</b>\n\n<code>{target_uid}</code> → <b>+{cnt}</b> бесплатных генераций",
+            reply_markup=admin_menu_kb(),
+        )
+        return
+
+    if state == "admin_balance":
+        if not is_admin(uid):
+            states.pop(uid)
+            return
+        parts = text.split()
+        if len(parts) != 2:
+            await message.answer("❌ Формат: <code>user_id сумма</code>")
+            return
+        try:
+            target_uid, amt = int(parts[0]), float(parts[1])
+        except ValueError:
+            await message.answer("❌ Неверные числа")
+            return
+        res = await db.execute(
+            "UPDATE users SET balance = balance + ? WHERE user_id=?", (amt, target_uid)
+        )
+        states.pop(uid)
+        if res.rowcount != 1:
+            await message.answer(f"❌ Пользователь <code>{target_uid}</code> не найден")
+            return
+        await message.answer(
+            f"✅ <b>Баланс изменён</b>\n\n<code>{target_uid}</code> → <b>{amt:+.2f} USDT</b>",
+            reply_markup=admin_menu_kb(),
+        )
+        return
+
+    await message.answer("👇 Используй меню ниже:", reply_markup=partner_menu_kb(uid))
+
+# ═══════════════════════════════════════════════════════════
+#                BACKGROUND TASKS
+# ═══════════════════════════════════════════════════════════
+async def payment_watcher():
+    log.info("payment_watcher started")
+    while True:
+        try:
+            await asyncio.sleep(15)
+            cutoff = (datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(minutes=15)).strftime("%Y-%m-%dT%H:%M:%S")
+            rows = await db.fetchall(
+                "SELECT id FROM orders WHERE status='pending' AND created_at > ?", (cutoff,)
+            )
+            for row in rows:
+                try:
+                    await try_process_order(row["id"])
+                except Exception as e:
+                    log.warning("watcher order %s: %s", row["id"], e)
+        except asyncio.CancelledError:
+            log.info("payment_watcher stopped")
+            break
+        except Exception:
+            log.exception("watcher loop error")
+
+async def recovery_on_startup():
+    rows = await db.fetchall("SELECT id FROM orders WHERE status='paid' AND generated=0 LIMIT 50")
+    for row in rows:
+        log.info("recovery order %s", row["id"])
+        try:
+            await process_paid_order(row["id"])
+        except Exception:
+            log.exception("recovery failed for %s", row["id"])
+
 async def health(request):
-    return web.Response(text="AURA two-bot system is alive")
+    return web.json_response({"status": "ok", "time": now_iso(), "price_usdt": PRICE_USDT})
 
 async def self_ping():
     if not RENDER_URL:
         return
-    async with ClientSession() as session:
+    async with ClientSession(timeout=ClientTimeout(total=20)) as s:
         while True:
             await asyncio.sleep(600)
             try:
-                async with session.get(RENDER_URL, timeout=15) as resp:
-                    logging.info(f"Self-ping: {resp.status}")
-            except Exception:
-                pass
+                async with s.get(RENDER_URL) as r:
+                    log.info("self-ping %s", r.status)
+            except Exception as e:
+                log.warning("self-ping failed: %s", e)
 
-async def main():
+# ═══════════════════════════════════════════════════════════
+#                        STARTUP
+# ═══════════════════════════════════════════════════════════
+@image_dp.startup()
+async def image_on_startup():
     await image_bot.delete_webhook(drop_pending_updates=True)
+    await image_bot.set_my_commands([BotCommand(command="start", description="🚀 Запустить AURA AI")])
+
+@partner_dp.startup()
+async def partner_on_startup():
     await partner_bot.delete_webhook(drop_pending_updates=True)
+    await partner_bot.set_my_commands([BotCommand(command="start", description="💼 Открыть кабинет")])
+
+# ═══════════════════════════════════════════════════════════
+#                        MAIN
+# ═══════════════════════════════════════════════════════════
+async def main():
+    await db.connect()
+    log.info("DB connected: %s", DB_PATH)
+    await recovery_on_startup()
 
     app = web.Application()
     app.router.add_get("/", health)
@@ -722,15 +1306,25 @@ async def main():
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", PORT)
     await site.start()
-    logging.info(f"Web server started on port {PORT}")
+    log.info("Web server on :%s", PORT)
 
-    asyncio.create_task(self_ping())
+    watcher_task = asyncio.create_task(payment_watcher())
+    ping_task = asyncio.create_task(self_ping()) if RENDER_URL else None
 
-    # Запускаем оба бота одновременно
-    await asyncio.gather(
-        image_dp.start_polling(image_bot),
-        partner_dp.start_polling(partner_bot)
-    )
+    try:
+        await asyncio.gather(
+            image_dp.start_polling(image_bot),
+            partner_dp.start_polling(partner_bot),
+        )
+    finally:
+        log.info("Shutting down...")
+        watcher_task.cancel()
+        if ping_task:
+            ping_task.cancel()
+        with contextlib.suppress(Exception):
+            await watcher_task
+        await db.close()
+        await runner.cleanup()
 
 if __name__ == "__main__":
     asyncio.run(main())
