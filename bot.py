@@ -29,6 +29,10 @@ XROCKET_API_KEY = os.getenv("XROCKET_API_KEY")
 CF_ACCOUNT_ID = os.getenv("CF_ACCOUNT_ID")
 CF_API_TOKEN = os.getenv("CF_API_TOKEN")
 
+TURSO_URL = os.getenv("TURSO_URL")
+TURSO_TOKEN = os.getenv("TURSO_TOKEN")
+DB_PATH = os.getenv("DB_PATH", "orders.db")  # fallback для локальной разработки
+
 PRICE_USDT = float(os.getenv("PRICE_USDT", "5"))
 REFERRAL_PERCENT = float(os.getenv("REFERRAL_PERCENT", "20"))
 MIN_WITHDRAW = float(os.getenv("MIN_WITHDRAW", "1"))
@@ -38,7 +42,6 @@ RENDER_URL = os.getenv("RENDER_EXTERNAL_URL", "")
 SHOW_PROMPT = os.getenv("SHOW_PROMPT", "1") == "1"
 RATE_LIMIT_COUNT = int(os.getenv("RATE_LIMIT_COUNT", "3"))
 RATE_LIMIT_WINDOW = int(os.getenv("RATE_LIMIT_WINDOW", "30"))
-DB_PATH = os.getenv("DB_PATH", "orders.db")
 
 ADMIN_IDS: set[str] = set()
 for var in ("ADMIN_IDS", "ADMIN_ID", "ADMIN_ID_2"):
@@ -77,30 +80,47 @@ image_dp = Dispatcher()
 partner_dp = Dispatcher()
 
 # ═══════════════════════════════════════════════════════════
-#                        DATABASE
+#                DATABASE (Turso + локальный fallback)
 # ═══════════════════════════════════════════════════════════
 class DB:
-    def __init__(self, path: str):
-        self.path = path
-        self._conn: Optional[aiosqlite.Connection] = None
+    """
+    Абстракция над БД.
+    - Если заданы TURSO_URL + TURSO_TOKEN → данные хранятся в облаке (переживают рестарт)
+    - Иначе → локальный SQLite (только для разработки, на Render теряется)
+    """
+
+    def __init__(self):
+        self._client = None       # Turso client
+        self._local = None        # aiosqlite connection
         self._lock = asyncio.Lock()
+        self._is_turso = False
 
     async def connect(self):
-        self._conn = await aiosqlite.connect(self.path)
-        self._conn.row_factory = aiosqlite.Row
-        await self._conn.execute("PRAGMA journal_mode=WAL")
-        await self._conn.execute("PRAGMA synchronous=NORMAL")
-        await self._conn.execute("PRAGMA busy_timeout=5000")
-        await self._conn.execute("PRAGMA foreign_keys=ON")
+        if TURSO_URL and TURSO_TOKEN:
+            from libsql_client import create_client
+            self._client = await create_client(TURSO_URL, auth_token=TURSO_TOKEN)
+            self._is_turso = True
+            log.info("✅ DB: Turso (persistent) — %s", TURSO_URL[:45])
+        else:
+            self._local = await aiosqlite.connect(DB_PATH)
+            self._local.row_factory = aiosqlite.Row
+            await self._local.execute("PRAGMA journal_mode=WAL")
+            await self._local.execute("PRAGMA synchronous=NORMAL")
+            await self._local.execute("PRAGMA busy_timeout=5000")
+            await self._local.execute("PRAGMA foreign_keys=ON")
+            log.warning("⚠️ DB: локальный SQLite (%s) — данные НЕ сохранятся на Render!", DB_PATH)
+
         await self._init_schema()
 
     async def close(self):
-        if self._conn:
-            await self._conn.close()
+        if self._is_turso and self._client:
+            await self._client.close()
+        elif self._local:
+            await self._local.close()
 
     async def _init_schema(self):
-        await self._conn.executescript("""
-            CREATE TABLE IF NOT EXISTS users (
+        schema = [
+            """CREATE TABLE IF NOT EXISTS users (
                 user_id INTEGER PRIMARY KEY,
                 username TEXT,
                 referrer_id INTEGER,
@@ -110,8 +130,8 @@ class DB:
                 preferred_style TEXT DEFAULT 'auto',
                 free_gens INTEGER DEFAULT 0,
                 created_at TEXT
-            );
-            CREATE TABLE IF NOT EXISTS orders (
+            )""",
+            """CREATE TABLE IF NOT EXISTS orders (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER NOT NULL,
                 invoice_id TEXT UNIQUE,
@@ -121,24 +141,24 @@ class DB:
                 generated INTEGER DEFAULT 0,
                 created_at TEXT,
                 paid_at TEXT
-            );
-            CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status);
-            CREATE INDEX IF NOT EXISTS idx_orders_user ON orders(user_id);
-            CREATE TABLE IF NOT EXISTS payments (
+            )""",
+            "CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status)",
+            "CREATE INDEX IF NOT EXISTS idx_orders_user ON orders(user_id)",
+            """CREATE TABLE IF NOT EXISTS payments (
                 invoice_id TEXT PRIMARY KEY,
                 user_id INTEGER,
                 amount REAL,
                 created_at TEXT
-            );
-            CREATE TABLE IF NOT EXISTS referral_earnings (
+            )""",
+            """CREATE TABLE IF NOT EXISTS referral_earnings (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 referrer_id INTEGER,
                 from_user_id INTEGER,
                 invoice_id TEXT,
                 amount REAL,
                 created_at TEXT
-            );
-            CREATE TABLE IF NOT EXISTS image_history (
+            )""",
+            """CREATE TABLE IF NOT EXISTS image_history (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER,
                 prompt TEXT,
@@ -146,9 +166,9 @@ class DB:
                 style TEXT,
                 file_id TEXT,
                 created_at TEXT
-            );
-            CREATE INDEX IF NOT EXISTS idx_history_user ON image_history(user_id);
-            CREATE TABLE IF NOT EXISTS payouts (
+            )""",
+            "CREATE INDEX IF NOT EXISTS idx_history_user ON image_history(user_id)",
+            """CREATE TABLE IF NOT EXISTS payouts (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER,
                 amount REAL,
@@ -158,8 +178,8 @@ class DB:
                 created_at TEXT,
                 processed_at TEXT,
                 error TEXT
-            );
-            CREATE TABLE IF NOT EXISTS broadcasts (
+            )""",
+            """CREATE TABLE IF NOT EXISTS broadcasts (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 admin_id INTEGER,
                 text TEXT,
@@ -167,34 +187,55 @@ class DB:
                 failed_count INTEGER DEFAULT 0,
                 deleted INTEGER DEFAULT 0,
                 created_at TEXT
-            );
-            CREATE TABLE IF NOT EXISTS broadcast_messages (
+            )""",
+            """CREATE TABLE IF NOT EXISTS broadcast_messages (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 broadcast_id INTEGER,
                 user_id INTEGER,
                 message_id INTEGER
-            );
-            CREATE INDEX IF NOT EXISTS idx_bm_broadcast ON broadcast_messages(broadcast_id);
-        """)
-        await self._conn.commit()
+            )""",
+            "CREATE INDEX IF NOT EXISTS idx_bm_broadcast ON broadcast_messages(broadcast_id)",
+        ]
+        for stmt in schema:
+            await self.execute(stmt)
 
-    async def execute(self, sql: str, params: tuple = ()):
+    async def execute(self, sql: str, params: tuple = ()) -> int:
+        """Возвращает количество затронутых строк (rowcount)."""
         async with self._lock:
-            cur = await self._conn.execute(sql, params)
-            await self._conn.commit()
-            return cur
+            if self._is_turso:
+                rs = await self._client.execute(sql, list(params))
+                return rs.rows_affected if hasattr(rs, "rows_affected") else 0
+            else:
+                cur = await self._local.execute(sql, params)
+                await self._local.commit()
+                return cur.rowcount
 
     async def fetchone(self, sql: str, params: tuple = ()):
         async with self._lock:
-            async with self._conn.execute(sql, params) as cur:
-                return await cur.fetchone()
+            if self._is_turso:
+                rs = await self._client.execute(sql, list(params))
+                if rs.rows:
+                    return dict(zip(rs.columns, rs.rows[0]))
+                return None
+            else:
+                async with self._local.execute(sql, params) as cur:
+                    return await cur.fetchone()
 
     async def fetchall(self, sql: str, params: tuple = ()):
         async with self._lock:
-            async with self._conn.execute(sql, params) as cur:
-                return await cur.fetchall()
+            if self._is_turso:
+                rs = await self._client.execute(sql, list(params))
+                return [dict(zip(rs.columns, r)) for r in rs.rows]
+            else:
+                async with self._local.execute(sql, params) as cur:
+                    return await cur.fetchall()
 
-db = DB(DB_PATH)
+    async def insert_returning_id(self, sql: str, params: tuple = ()) -> int:
+        """INSERT ... RETURNING id — работает и в Turso и в SQLite 3.35+"""
+        row = await self.fetchone(sql, params)
+        return row["id"] if row else 0
+
+db = DB()
 
 # ═══════════════════════════════════════════════════════════
 #              STATE + RATE LIMIT
@@ -412,12 +453,11 @@ async def generate_and_send(user_id: int, prompt: str, style: str) -> bool:
         img_bytes, eng = await generate_image(prompt, style)
         photo = BufferedInputFile(img_bytes, filename="aura.png")
 
-        cur = await db.execute(
+        hist_id = await db.insert_returning_id(
             "INSERT INTO image_history (user_id, prompt, eng_prompt, style, created_at) "
-            "VALUES (?, ?, ?, ?, ?)",
+            "VALUES (?, ?, ?, ?, ?) RETURNING id",
             (user_id, prompt, eng, style, now_iso()),
         )
-        hist_id = cur.lastrowid
 
         kb = InlineKeyboardMarkup(inline_keyboard=[[
             InlineKeyboardButton(text="🔄 Ещё вариант", callback_data=f"regen:{hist_id}")
@@ -470,8 +510,10 @@ async def process_paid_order(order_id: int):
     if not row or row["generated"] == 1:
         return
 
-    res = await db.execute("UPDATE orders SET generated=1 WHERE id=? AND generated=0", (order_id,))
-    if res.rowcount != 1:
+    affected = await db.execute(
+        "UPDATE orders SET generated=1 WHERE id=? AND generated=0", (order_id,)
+    )
+    if affected != 1:
         return
 
     user_id = row["user_id"]
@@ -479,11 +521,11 @@ async def process_paid_order(order_id: int):
     prompt = row["prompt"]
     style = row["style"] or "auto"
 
-    pay_res = await db.execute(
+    pay_affected = await db.execute(
         "INSERT OR IGNORE INTO payments (invoice_id, user_id, amount, created_at) VALUES (?, ?, ?, ?)",
         (invoice_id, user_id, PRICE_USDT, now_iso()),
     )
-    if pay_res.rowcount == 1:
+    if pay_affected == 1:
         await credit_referral(user_id, invoice_id)
         await db.execute("UPDATE orders SET status='paid', paid_at=? WHERE id=?", (now_iso(), order_id))
 
@@ -500,10 +542,10 @@ async def process_paid_order(order_id: int):
             )
 
 async def try_process_order(order_id: int) -> tuple[bool, str]:
-    res = await db.execute(
+    affected = await db.execute(
         "UPDATE orders SET status='checking' WHERE id=? AND status='pending'", (order_id,)
     )
-    if res.rowcount != 1:
+    if affected != 1:
         row = await db.fetchone("SELECT status FROM orders WHERE id=?", (order_id,))
         st = row["status"] if row else "unknown"
         return st == "paid", st
@@ -559,12 +601,11 @@ async def submit_prompt_flow(uid: int, prompt: str):
         invoice = await create_invoice(PRICE_USDT, prompt)
         invoice_id = str(invoice["id"])
         pay_link = invoice["links"]["telegramBotLink"]
-        cur = await db.execute(
+        order_id = await db.insert_returning_id(
             "INSERT INTO orders (user_id, invoice_id, prompt, style, status, created_at) "
-            "VALUES (?, ?, ?, ?, 'pending', ?)",
+            "VALUES (?, ?, ?, ?, 'pending', ?) RETURNING id",
             (uid, invoice_id, prompt, style, now_iso()),
         )
-        order_id = cur.lastrowid
     except Exception as e:
         await status.edit_text(f"❌ <b>Ошибка счёта</b>\n<code>{html.escape(str(e))[:200]}</code>")
         return
@@ -964,11 +1005,11 @@ async def p_withdraw(callback: CallbackQuery):
         await callback.answer("Сначала укажи реквизиты в «⚙️ Реквизиты»", show_alert=True)
         return
 
-    res = await db.execute(
+    affected = await db.execute(
         "UPDATE users SET balance = balance - ? WHERE user_id=? AND balance >= ?",
         (balance, uid, balance),
     )
-    if res.rowcount != 1:
+    if affected != 1:
         await callback.answer("Баланс изменился. Попробуй снова.", show_alert=True)
         return
     await db.execute(
@@ -1086,10 +1127,10 @@ async def a_pay(callback: CallbackQuery):
         await callback.answer("⛔", show_alert=True)
         return
     payout_id = int(callback.data.split(":")[1])
-    res = await db.execute(
+    affected = await db.execute(
         "UPDATE payouts SET status='processing' WHERE id=? AND status='pending'", (payout_id,)
     )
-    if res.rowcount != 1:
+    if affected != 1:
         await callback.answer("Уже обработано", show_alert=True)
         return
     row = await db.fetchone(
@@ -1141,7 +1182,7 @@ async def a_pay(callback: CallbackQuery):
         )
         await callback.answer("Ошибка!", show_alert=True)
 
-# ─── BROADCAST: отправка + удаление ───
+# ─── BROADCAST ───
 @partner_dp.callback_query(F.data == "a_broadcast")
 async def a_broadcast(callback: CallbackQuery):
     if not is_admin(callback.from_user.id):
@@ -1225,11 +1266,10 @@ async def a_bcast_del(callback: CallbackQuery):
         )
 
 async def send_broadcast(admin_id: int, text: str) -> int:
-    cur = await db.execute(
-        "INSERT INTO broadcasts (admin_id, text, created_at) VALUES (?, ?, ?)",
+    broadcast_id = await db.insert_returning_id(
+        "INSERT INTO broadcasts (admin_id, text, created_at) VALUES (?, ?, ?) RETURNING id",
         (admin_id, text, now_iso()),
     )
-    broadcast_id = cur.lastrowid
 
     users = await db.fetchall("SELECT user_id FROM users")
     sent = failed = 0
@@ -1341,11 +1381,11 @@ async def partner_text(message: Message):
         except ValueError:
             await message.answer("❌ Неверные числа")
             return
-        res = await db.execute(
+        affected = await db.execute(
             "UPDATE users SET free_gens = free_gens + ? WHERE user_id=?", (cnt, target_uid)
         )
         states.pop(uid)
-        if res.rowcount != 1:
+        if affected != 1:
             await message.answer(f"❌ Пользователь <code>{target_uid}</code> не найден")
             return
         await message.answer(
@@ -1367,11 +1407,11 @@ async def partner_text(message: Message):
         except ValueError:
             await message.answer("❌ Неверные числа")
             return
-        res = await db.execute(
+        affected = await db.execute(
             "UPDATE users SET balance = balance + ? WHERE user_id=?", (amt, target_uid)
         )
         states.pop(uid)
-        if res.rowcount != 1:
+        if affected != 1:
             await message.answer(f"❌ Пользователь <code>{target_uid}</code> не найден")
             return
         await message.answer(
@@ -1420,7 +1460,12 @@ async def recovery_on_startup():
             log.exception("recovery failed for %s", row["id"])
 
 async def health(request):
-    return web.json_response({"status": "ok", "time": now_iso(), "price_usdt": PRICE_USDT})
+    return web.json_response({
+        "status": "ok",
+        "db": "turso" if db._is_turso else "local",
+        "time": now_iso(),
+        "price_usdt": PRICE_USDT,
+    })
 
 async def ping(request):
     return web.Response(text="pong")
@@ -1455,7 +1500,6 @@ async def partner_on_startup():
 # ═══════════════════════════════════════════════════════════
 async def main():
     await db.connect()
-    log.info("DB connected: %s", DB_PATH)
     await recovery_on_startup()
 
     app = web.Application()
